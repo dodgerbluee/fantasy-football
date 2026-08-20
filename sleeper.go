@@ -51,6 +51,28 @@ func (c *sleeperClient) get(path string, dest any) error {
 	return json.Unmarshal(body, dest)
 }
 
+func resolveSleeperUserID(c *sleeperClient, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defaultYouUserID
+	}
+	digits := true
+	for _, r := range raw {
+		if r < '0' || r > '9' {
+			digits = false
+			break
+		}
+	}
+	if digits && len(raw) >= 6 {
+		return raw
+	}
+	var user sleeperUser
+	if err := c.get("/user/"+raw, &user); err != nil || user.UserID == "" {
+		return raw
+	}
+	return user.UserID
+}
+
 type sleeperLeague struct {
 	LeagueID        string            `json:"league_id"`
 	Name            string            `json:"name"`
