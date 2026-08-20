@@ -287,6 +287,15 @@ func main() {
 		}
 	})
 
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/api/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+
 	dist := filepath.Join("web", "dist")
 	if info, err := os.Stat(dist); err == nil && info.IsDir() {
 		fileServer := http.FileServer(http.Dir(dist))
@@ -305,13 +314,14 @@ func main() {
 	}
 
 	handler := cors(mux)
-	addr := ":" + port
+	host := env("HOST", "0.0.0.0")
+	addr := host + ":" + port
 	if src, model := llmSource(); src == "openai" {
 		log.Printf("llm openai (%s)", model)
 	} else {
 		log.Printf("llm ollama %s (%s)", env("OLLAMA_URL", defaultOllamaURL), model)
 	}
-	log.Printf("listening on http://127.0.0.1%s", addr)
+	log.Printf("listening on http://%s", addr)
 	if err := http.ListenAndServe(addr, handler); err != nil {
 		log.Fatal(err)
 	}
