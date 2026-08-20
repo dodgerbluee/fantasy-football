@@ -1,0 +1,444 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+)
+
+type playerList struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Available int       `json:"available"`
+	Taken     int       `json:"taken"`
+	Unmatched int       `json:"unmatched"`
+	Players   []ranking `json:"players"`
+}
+
+type boardSnapshot struct {
+	LeagueName    string       `json:"leagueName"`
+	LeagueID      string       `json:"leagueId"`
+	DraftID       string       `json:"draftId"`
+	DraftStatus   string       `json:"draftStatus"`
+	DraftType     string       `json:"draftType"`
+	Season        string       `json:"season"`
+	StartTime     *int64       `json:"startTime"`
+	OnTheClock    string       `json:"onTheClock"`
+	OnTheClockID  string       `json:"onTheClockId"`
+	CurrentPickNo int          `json:"currentPickNo"`
+	PickCount     int          `json:"pickCount"`
+	KeeperCount   int          `json:"keeperCount"`
+	YouUserID     string       `json:"youUserId"`
+	UpdatedAt     time.Time    `json:"updatedAt"`
+	LastPick      *ranking     `json:"lastPick,omitempty"`
+	Lists         []playerList `json:"lists"`
+	Mock          bool         `json:"mock"`
+	Model         string       `json:"model"`
+}
+
+type namedList struct {
+	id   string
+	name string
+	rows []ranking
+}
+
+type store struct {
+	mu            sync.RWMutex
+	lists         []namedList
+	picks         map[string]sleeperPick
+	pickList      []sleeperPick
+	users         map[string]sleeperUser
+	league        sleeperLeague
+	draft         sleeperDraft
+	manualSleeper map[string]bool
+	manualIDs     map[string]bool
+	updatedAt     time.Time
+	youUserID     string
+	manualPath    string
+	fingerprint   string
+	mockBySlot    bool
+	mockDraftID   string
+	homeLeague    sleeperLeague
+	userCache     map[string]sleeperUser
+}
+
+func newStore(lists []namedList, youUserID, manualPath string) *store {
+	s := &store{
+		lists:         lists,
+		picks:         map[string]sleeperPick{},
+		pickList:      nil,
+		users:         map[string]sleeperUser{},
+		manualSleeper: map[string]bool{},
+		manualIDs:     map[string]bool{},
+		youUserID:     youUserID,
+		manualPath:    manualPath,
+		userCache:     map[string]sleeperUser{},
+	}
+	s.loadManual()
+	return s
+}
+
+func (s *store) apply(league sleeperLeague, draft sleeperDraft, users []sleeperUser, picks []sleeperPick) bool {
+	fp := draft.Status + "|" + league.Metadata["on_the_clock_user_id"] + "|" + league.Metadata["current_pick_no"]
+	for _, p := range picks {
+		fp += fmt.Sprintf("|%d:%s:%s", p.PickNo, p.PlayerID, p.PickedBy)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mockDraftID != "" {
+		return false
+	}
+	if fp == s.fingerprint && len(s.users) == len(users) {
+		return false
+	}
+	s.fingerprint = fp
+	s.league = league
+	if league.LeagueID != "" && len(league.RosterPositions) > 0 {
+		s.homeLeague = league
+	}
+	s.draft = draft
+	s.mockBySlot = false
+	s.users = map[string]sleeperUser{}
+	for _, u := range users {
+		s.users[u.UserID] = u
+	}
+	s.picks = map[string]sleeperPick{}
+	s.pickList = append([]sleeperPick{}, picks...)
+	for _, p := range picks {
+		if p.PlayerID == "" {
+			continue
+		}
+		s.picks[p.PlayerID] = p
+	}
+	s.updatedAt = time.Now()
+	return true
+}
+
+func (s *store) setWatch(draftID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mockDraftID = parseDraftID(draftID)
+	s.fingerprint = ""
+	if s.mockDraftID == "" {
+		s.mockBySlot = false
+	}
+}
+
+func (s *store) watchedID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mockDraftID
+}
+
+func (s *store) applyMock(draft sleeperDraft, fetched []sleeperUser, picks []sleeperPick) bool {
+	fp := fmt.Sprintf("mock|%s|%v", draft.Status, draft.LastPicked)
+	for _, p := range picks {
+		fp += fmt.Sprintf("|%d:%s:%d", p.PickNo, p.PlayerID, p.DraftSlot)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mockDraftID == "" {
+		return false
+	}
+	if fp == s.fingerprint {
+		return false
+	}
+	s.fingerprint = fp
+	s.mockBySlot = true
+	s.draft = draft
+	for _, u := range fetched {
+		if u.UserID != "" {
+			s.userCache[u.UserID] = u
+		}
+	}
+	cached := make([]sleeperUser, 0, len(s.userCache))
+	for _, u := range s.userCache {
+		cached = append(cached, u)
+	}
+	s.users = mockSlotUsers(draft, cached, picks)
+	s.picks = map[string]sleeperPick{}
+	s.pickList = append([]sleeperPick{}, picks...)
+	for _, p := range picks {
+		if p.PlayerID == "" {
+			continue
+		}
+		s.picks[p.PlayerID] = p
+	}
+	if s.league.Name == "" || s.mockBySlot {
+		title := draftTitle(draft)
+		s.league.Name = title
+		if draft.Season != "" {
+			s.league.Season = draft.Season
+		}
+	}
+	s.updatedAt = time.Now()
+	return true
+}
+
+func (s *store) findLocked(id string) (ranking, bool) {
+	for _, list := range s.lists {
+		for _, row := range list.rows {
+			if row.ID == id {
+				return row, true
+			}
+		}
+	}
+	return ranking{}, false
+}
+
+func (s *store) toggle(id string) (ranking, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, ok := s.findLocked(id)
+	if !ok {
+		return ranking{}, os.ErrNotExist
+	}
+	if row.SleeperID != "" {
+		if _, drafted := s.picks[row.SleeperID]; drafted {
+			return s.decorateLocked(row), nil
+		}
+		s.manualSleeper[row.SleeperID] = !s.manualSleeper[row.SleeperID]
+		if !s.manualSleeper[row.SleeperID] {
+			delete(s.manualSleeper, row.SleeperID)
+		}
+	} else {
+		s.manualIDs[id] = !s.manualIDs[id]
+		if !s.manualIDs[id] {
+			delete(s.manualIDs, id)
+		}
+	}
+	if err := s.saveManualLocked(); err != nil {
+		return ranking{}, err
+	}
+	return s.decorateLocked(row), nil
+}
+
+func (s *store) snapshot() boardSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	keepers := 0
+	for _, pick := range s.picks {
+		if pick.IsKeeper {
+			keepers++
+		}
+	}
+	var last *ranking
+	lastNo := 0
+	outLists := make([]playerList, 0, len(s.lists))
+	for _, list := range s.lists {
+		players := make([]ranking, 0, len(list.rows))
+		taken, unmatched := 0, 0
+		for _, row := range list.rows {
+			item := s.decorateLocked(row)
+			if item.SleeperID == "" {
+				unmatched++
+			}
+			if item.Taken {
+				taken++
+				if !item.IsKeeper && item.PickNo >= lastNo {
+					copyRow := item
+					last = &copyRow
+					lastNo = item.PickNo
+				}
+			}
+			players = append(players, item)
+		}
+		outLists = append(outLists, playerList{
+			ID:        list.id,
+			Name:      list.name,
+			Available: len(players) - taken,
+			Taken:     taken,
+			Unmatched: unmatched,
+			Players:   players,
+		})
+	}
+	onClock, onClockID, pickNo := s.clockLocked()
+	status := s.draft.Status
+	if status == "in_progress" {
+		status = "drafting"
+	}
+	season := s.league.Season
+	if s.mockBySlot && s.draft.Season != "" {
+		season = s.draft.Season
+	}
+	return boardSnapshot{
+		LeagueName:    s.league.Name,
+		LeagueID:      s.league.LeagueID,
+		DraftID:       s.draft.DraftID,
+		DraftStatus:   status,
+		DraftType:     s.draft.Type,
+		Season:        season,
+		StartTime:     s.draft.StartTime,
+		OnTheClock:    onClock,
+		OnTheClockID:  onClockID,
+		CurrentPickNo: pickNo,
+		PickCount:     len(s.picks),
+		KeeperCount:   keepers,
+		YouUserID:     s.youUserID,
+		UpdatedAt:     s.updatedAt,
+		LastPick:      last,
+		Lists:         outLists,
+		Mock:          s.mockBySlot,
+		Model:         aiModel(),
+	}
+}
+
+func (s *store) clockLocked() (string, string, int) {
+	if !s.mockBySlot {
+		id := ""
+		pickNo := 0
+		if s.league.Metadata != nil {
+			id = s.league.Metadata["on_the_clock_user_id"]
+			pickNo = atoi(s.league.Metadata["current_pick_no"])
+		}
+		return displayName(s.users[id]), id, pickNo
+	}
+	if s.draft.Status == "complete" {
+		return "", "", 0
+	}
+	maxPick := 0
+	for _, p := range s.pickList {
+		if p.PlayerID != "" && p.PickNo > maxPick {
+			maxPick = p.PickNo
+		}
+	}
+	next := maxPick + 1
+	slot := snakeSlot(next, s.teamCount(), s.draft.Type)
+	id := slotID(slot)
+	name := displayName(s.users[id])
+	if name == "" {
+		name = "Slot " + strconv.Itoa(slot)
+	}
+	return name, id, next
+}
+
+func (s *store) decorateLocked(row ranking) ranking {
+	if row.SleeperID != "" {
+		if pick, ok := s.picks[row.SleeperID]; ok {
+			owner := s.ownerID(pick)
+			user := s.users[owner]
+			if user.DisplayName == "" {
+				user = s.users[pick.PickedBy]
+			}
+			row.Taken = true
+			row.IsKeeper = pick.IsKeeper
+			row.PickNo = pick.PickNo
+			row.Round = pick.Round
+			row.DraftSlot = pick.DraftSlot
+			row.PickedBy = pick.PickedBy
+			if row.PickedBy == "" {
+				row.PickedBy = owner
+			}
+			row.PickedByName = displayName(user)
+			row.TeamName = teamName(user)
+			row.Manual = false
+			return row
+		}
+		if s.manualSleeper[row.SleeperID] {
+			row.Taken = true
+			row.Manual = true
+			row.PickedByName = "Manual"
+			return row
+		}
+	}
+	if s.manualIDs[row.ID] {
+		row.Taken = true
+		row.Manual = true
+		row.PickedByName = "Manual"
+	}
+	return row
+}
+
+type manualFile struct {
+	Sleeper []string `json:"sleeper"`
+	IDs     []string `json:"ids"`
+}
+
+func (s *store) loadManual() {
+	raw, err := os.ReadFile(s.manualPath)
+	if err != nil {
+		return
+	}
+	var file manualFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		var ids []string
+		if json.Unmarshal(raw, &ids) != nil {
+			return
+		}
+		file.IDs = ids
+	}
+	for _, id := range file.Sleeper {
+		s.manualSleeper[id] = true
+	}
+	for _, id := range file.IDs {
+		s.manualIDs[id] = true
+	}
+}
+
+func (s *store) saveManualLocked() error {
+	file := manualFile{Sleeper: []string{}, IDs: []string{}}
+	for id, on := range s.manualSleeper {
+		if on {
+			file.Sleeper = append(file.Sleeper, id)
+		}
+	}
+	for id, on := range s.manualIDs {
+		if on {
+			file.IDs = append(file.IDs, id)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(s.manualPath), 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(file, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.manualPath, raw, 0o644)
+}
+
+func displayName(u sleeperUser) string {
+	if u.DisplayName != "" {
+		return u.DisplayName
+	}
+	return u.UserID
+}
+
+func teamName(u sleeperUser) string {
+	if u.Metadata != nil {
+		if name := u.Metadata["team_name"]; name != "" {
+			return name
+		}
+	}
+	return displayName(u)
+}
+
+func loadPlayers(path string, client *sleeperClient) (map[string]sleeperPlayer, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		info, _ := os.Stat(path)
+		if info != nil && time.Since(info.ModTime()) < 24*time.Hour {
+			var players map[string]sleeperPlayer
+			if err := json.Unmarshal(raw, &players); err == nil && len(players) > 0 {
+				return players, nil
+			}
+		}
+	}
+	var players map[string]sleeperPlayer
+	if err := client.get("/players/nfl?active=true", &players); err != nil {
+		if raw, readErr := os.ReadFile(path); readErr == nil {
+			if json.Unmarshal(raw, &players) == nil && len(players) > 0 {
+				return players, nil
+			}
+		}
+		return nil, err
+	}
+	if raw, err := json.Marshal(players); err == nil {
+		_ = os.MkdirAll(filepath.Dir(path), 0o755)
+		_ = os.WriteFile(path, raw, 0o644)
+	}
+	return players, nil
+}

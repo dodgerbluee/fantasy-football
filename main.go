@@ -1,0 +1,397 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	_ "embed"
+)
+
+//go:embed data/rankings.csv
+var embeddedKeeper []byte
+
+//go:embed data/season.csv
+var embeddedSeason []byte
+
+const (
+	defaultLeagueID  = "1389347096515059712"
+	defaultDraftID   = "1389347096515059713"
+	defaultYouUserID = "739209772242522112"
+)
+
+type hub struct {
+	mu      sync.Mutex
+	clients map[chan []byte]struct{}
+}
+
+func newHub() *hub {
+	return &hub{clients: map[chan []byte]struct{}{}}
+}
+
+func (h *hub) add() chan []byte {
+	ch := make(chan []byte, 8)
+	h.mu.Lock()
+	h.clients[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch
+}
+
+func (h *hub) remove(ch chan []byte) {
+	h.mu.Lock()
+	delete(h.clients, ch)
+	h.mu.Unlock()
+	close(ch)
+}
+
+func (h *hub) broadcast(payload []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.clients {
+		select {
+		case ch <- payload:
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- payload:
+			default:
+			}
+		}
+	}
+}
+
+func main() {
+	loadDotEnv()
+	dataDir := resolveDataDir()
+	leagueID := env("SLEEPER_LEAGUE_ID", defaultLeagueID)
+	draftID := env("SLEEPER_DRAFT_ID", defaultDraftID)
+	youUserID := env("SLEEPER_USER_ID", defaultYouUserID)
+	port := env("PORT", "8791")
+	pollEvery := 2 * time.Second
+
+	client := newSleeperClient()
+	playersPath := filepath.Join(dataDir, "players-nfl.json")
+	if _, err := os.Stat(playersPath); err != nil {
+		fallback := filepath.Join("..", "data", "players-nfl.json")
+		if _, err := os.Stat(fallback); err == nil {
+			playersPath = fallback
+		}
+	}
+	players, err := loadPlayers(playersPath, client)
+	if err != nil {
+		log.Fatalf("players: %v", err)
+	}
+
+	keeper, err := parseRankings(embeddedKeeper, "keeper")
+	if err != nil {
+		log.Fatalf("keeper rankings: %v", err)
+	}
+	season, err := parseRankings(embeddedSeason, "season")
+	if err != nil {
+		log.Fatalf("season rankings: %v", err)
+	}
+	keeper = matchPlayers(keeper, players)
+	season = matchPlayers(season, players)
+	st := newStore([]namedList{
+		{id: "keeper", name: "Keeper", rows: keeper},
+		{id: "season", name: "This season", rows: season},
+	}, youUserID, filepath.Join(dataDir, "manual.json"))
+	events := newHub()
+	var refreshMu sync.Mutex
+
+	refresh := func() error {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+		if mockID := st.watchedID(); mockID != "" {
+			return refreshMock(st, client, mockID, events)
+		}
+		var league sleeperLeague
+		var draft sleeperDraft
+		var users []sleeperUser
+		var picks []sleeperPick
+		if err := client.get("/league/"+leagueID, &league); err != nil {
+			return err
+		}
+		if draftID == "" {
+			draftID = league.DraftID
+		}
+		if err := client.get("/draft/"+draftID, &draft); err != nil {
+			return err
+		}
+		if err := client.get("/league/"+leagueID+"/users", &users); err != nil {
+			return err
+		}
+		if err := client.get("/draft/"+draftID+"/picks", &picks); err != nil {
+			return err
+		}
+		if st.apply(league, draft, users, picks) {
+			raw, _ := json.Marshal(st.snapshot())
+			events.broadcast(raw)
+		}
+		return nil
+	}
+
+	if err := refresh(); err != nil {
+		log.Fatalf("sleeper bootstrap: %v", err)
+	}
+	snap := st.snapshot()
+	log.Printf("board ready: keeper %d / season %d, sleeper taken %d",
+		len(snap.Lists[0].Players), len(snap.Lists[1].Players), snap.PickCount)
+
+	go func() {
+		ticker := time.NewTicker(pollEvery)
+		defer ticker.Stop()
+		for range ticker.C {
+			if err := refresh(); err != nil {
+				log.Printf("poll: %v", err)
+			}
+		}
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/grades", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ai") == "1" {
+			writeJSON(w, st.gradeWithAI())
+			return
+		}
+		writeJSON(w, st.gradeReport())
+	})
+	mux.HandleFunc("/api/grades/ai", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, st.gradeWithAI())
+	})
+	mux.HandleFunc("/api/watch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeJSON(w, st.snapshot())
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		id := parseDraftID(r.URL.Query().Get("id"))
+		if id == "" {
+			raw, _ := io.ReadAll(r.Body)
+			id = readMockID(raw, "")
+		}
+		st.setWatch(id)
+		if err := refresh(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		raw, _ := json.Marshal(st.snapshot())
+		events.broadcast(raw)
+		writeJSON(w, st.snapshot())
+	})
+	mux.HandleFunc("/api/mock", func(w http.ResponseWriter, r *http.Request) {
+		id := parseDraftID(r.URL.Query().Get("id"))
+		if id == "" {
+			raw, _ := io.ReadAll(r.Body)
+			id = readMockID(raw, "")
+		}
+		report, err := st.gradeMock(client, id, r.URL.Query().Get("ai") == "1")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, report)
+	})
+	mux.HandleFunc("/api/mock/ai", func(w http.ResponseWriter, r *http.Request) {
+		id := parseDraftID(r.URL.Query().Get("id"))
+		if id == "" {
+			raw, _ := io.ReadAll(r.Body)
+			id = readMockID(raw, "")
+		}
+		report, err := st.gradeMock(client, id, true)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, report)
+	})
+	mux.HandleFunc("/api/teams", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, st.gradeReport())
+	})
+	mux.HandleFunc("/api/ask", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost && r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, st.askAI(r.URL.Query().Get("user")))
+	})
+	mux.HandleFunc("/api/board", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("refresh") == "1" || st.watchedID() != "" {
+			if err := refresh(); err != nil {
+				log.Printf("board refresh: %v", err)
+			}
+		}
+		writeJSON(w, st.snapshot())
+	})
+	mux.HandleFunc("/api/players/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/players/"), "/toggle")
+		id = strings.Trim(id, "/")
+		row, err := st.toggle(id)
+		if err != nil {
+			http.Error(w, "player not found", http.StatusNotFound)
+			return
+		}
+		raw, _ := json.Marshal(st.snapshot())
+		events.broadcast(raw)
+		writeJSON(w, row)
+	})
+	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "stream unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		ch := events.add()
+		defer events.remove(ch)
+		if raw, err := json.Marshal(st.snapshot()); err == nil {
+			fmt.Fprintf(w, "data: %s\n\n", raw)
+			flusher.Flush()
+		}
+		keepalive := time.NewTicker(15 * time.Second)
+		defer keepalive.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case payload, ok := <-ch:
+				if !ok {
+					return
+				}
+				fmt.Fprintf(w, "data: %s\n\n", payload)
+				flusher.Flush()
+			case <-keepalive.C:
+				fmt.Fprintf(w, ": ping\n\n")
+				flusher.Flush()
+			}
+		}
+	})
+
+	dist := filepath.Join("web", "dist")
+	if info, err := os.Stat(dist); err == nil && info.IsDir() {
+		fileServer := http.FileServer(http.Dir(dist))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				http.NotFound(w, r)
+				return
+			}
+			path := filepath.Join(dist, filepath.Clean(r.URL.Path))
+			if _, err := os.Stat(path); err == nil && !isDir(path) {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			http.ServeFile(w, r, filepath.Join(dist, "index.html"))
+		})
+	}
+
+	handler := cors(mux)
+	addr := ":" + port
+	if src, model := llmSource(); src == "openai" {
+		log.Printf("llm openai (%s)", model)
+	} else {
+		log.Printf("llm ollama %s (%s)", env("OLLAMA_URL", defaultOllamaURL), model)
+	}
+	log.Printf("listening on http://127.0.0.1%s", addr)
+	if err := http.ListenAndServe(addr, handler); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func env(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func loadDotEnv() {
+	paths := []string{".env"}
+	if wd, err := os.Getwd(); err == nil {
+		paths = append(paths, filepath.Join(wd, ".env"), filepath.Join(wd, "..", ".env"))
+	}
+	seen := map[string]bool{}
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil || seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			key, val, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			key = strings.TrimSpace(key)
+			val = strings.Trim(strings.TrimSpace(val), `"'`)
+			if key == "" || os.Getenv(key) != "" {
+				continue
+			}
+			_ = os.Setenv(key, val)
+		}
+	}
+}
+
+func resolveDataDir() string {
+	candidates := []string{"data", filepath.Join("board", "data")}
+	for _, dir := range candidates {
+		if _, err := os.Stat(filepath.Join(dir, "rankings.csv")); err == nil {
+			return dir
+		}
+	}
+	_ = os.MkdirAll("data", 0o755)
+	return "data"
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
