@@ -145,6 +145,9 @@ func (s *store) advise(userID string) askResult {
 	if len(out) > 0 {
 		narrative = "Take " + out[0].Name + ". " + narrative
 	}
+	if me.Grade.Needs == nil {
+		me.Grade.Needs = []string{}
+	}
 	return askResult{
 		Source:      "board",
 		For:         me.Name,

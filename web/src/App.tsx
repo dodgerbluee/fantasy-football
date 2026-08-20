@@ -314,14 +314,24 @@ export default function App() {
     }
   }
 
-  async function askAI() {
+	async function askAI() {
     setAsking(true);
+    let shown = false;
     try {
-      const res = await fetch("/api/ask", { method: "POST" });
-      if (!res.ok) throw new Error(await res.text());
-      setAsk(await res.json());
+      const fast = await fetch("/api/ask", { method: "POST", cache: "no-store" });
+      if (!fast.ok) throw new Error(await fast.text());
+      setAsk((await fast.json()) as AskResult);
+      shown = true;
+      const overlay = await fetch("/api/ask?overlay=1", {
+        method: "POST",
+        cache: "no-store",
+        signal: AbortSignal.timeout(20000),
+      });
+      if (overlay.ok) {
+        setAsk((await overlay.json()) as AskResult);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Ask AI failed");
+      if (!shown) setError(err instanceof Error ? err.message : "Ask AI failed");
     } finally {
       setAsking(false);
     }
@@ -517,7 +527,7 @@ export default function App() {
             <span className="clock">{formatTime(board.startTime)}</span>
           ) : null}
           <button className="ghost" onClick={() => void askAI()} disabled={asking}>
-            {asking ? "Thinking" : "Ask AI"}
+            {asking ? (ask ? "Gemma…" : "Thinking") : "Ask AI"}
           </button>
           <button className="refresh" onClick={() => void load(true)} disabled={refreshing}>
             {refreshing ? "Syncing" : "Refresh"}
@@ -556,9 +566,9 @@ export default function App() {
             </div>
             <button className="ghost" onClick={() => setAsk(null)}>Close</button>
           </div>
-          {ask.needs.length ? <p className="needs">Needs {ask.needs.join(" · ")}</p> : null}
+          {ask.needs?.length ? <p className="needs">Needs {ask.needs.join(" · ")}</p> : null}
           <div className="ask-grid">
-            {ask.suggestions.map((sug) => (
+            {(ask.suggestions || []).map((sug) => (
               <div key={sug.name} className="ask-card">
                 {sug.logoUrl ? <img src={sug.logoUrl} alt="" /> : null}
                 <div>

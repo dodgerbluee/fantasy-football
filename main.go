@@ -75,11 +75,12 @@ func main() {
 	dataDir := resolveDataDir()
 	leagueID := env("SLEEPER_LEAGUE_ID", defaultLeagueID)
 	draftID := env("SLEEPER_DRAFT_ID", defaultDraftID)
-	youUserID := env("SLEEPER_USER_ID", defaultYouUserID)
 	port := env("PORT", "8791")
 	pollEvery := 2 * time.Second
 
 	client := newSleeperClient()
+	youUserID := resolveSleeperUserID(client, env("SLEEPER_USER_ID", defaultYouUserID))
+	log.Printf("you sleeper id %s", youUserID)
 	playersPath := filepath.Join(dataDir, "players-nfl.json")
 	if _, err := os.Stat(playersPath); err != nil {
 		fallback := filepath.Join("..", "data", "players-nfl.json")
@@ -226,7 +227,7 @@ func main() {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		writeJSON(w, st.askAI(r.URL.Query().Get("user")))
+		writeJSON(w, st.askAI(r.URL.Query().Get("user"), r.URL.Query().Get("overlay") == "1"))
 	})
 	mux.HandleFunc("/api/board", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("refresh") == "1" || st.watchedID() != "" {
@@ -288,12 +289,14 @@ func main() {
 	})
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
+		_, _ = w.Write([]byte("ok ask=instant\n"))
 	})
 	mux.HandleFunc("/api/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
+		_, _ = w.Write([]byte("ok ask=instant\n"))
 	})
 
 	dist := filepath.Join("web", "dist")
@@ -350,7 +353,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 
 func env(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
+		return strings.Trim(v, `"'`)
 	}
 	return fallback
 }

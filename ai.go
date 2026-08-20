@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -50,6 +52,7 @@ type ollamaGenerateRequest struct {
 	Model   string         `json:"model"`
 	Prompt  string         `json:"prompt"`
 	Stream  bool           `json:"stream"`
+	Think   *bool          `json:"think,omitempty"`
 	Format  any            `json:"format,omitempty"`
 	Stop    []string       `json:"stop,omitempty"`
 	Options map[string]any `json:"options,omitempty"`
@@ -59,6 +62,7 @@ type llmOpts struct {
 	Format  any
 	Predict int
 	Stop    []string
+	Timeout time.Duration
 }
 
 type ollamaGenerateResponse struct {
@@ -100,6 +104,25 @@ func completeLLMOpts(prompt string, opts llmOpts) (string, error) {
 	return completeOllama(env("OLLAMA_URL", defaultOllamaURL), aiModel(), prompt, opts)
 }
 
+func ollamaTimeout() time.Duration {
+	sec := 20
+	if v := env("OLLAMA_TIMEOUT", "20"); v != "" {
+		fmt.Sscanf(v, "%d", &sec)
+	}
+	if sec < 3 {
+		sec = 3
+	}
+	if sec > 45 {
+		sec = 45
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func ollamaThink() bool {
+	v := strings.ToLower(env("OLLAMA_THINK", "false"))
+	return v == "1" || v == "true" || v == "yes"
+}
+
 func completeOllama(rawURL, model, prompt string, opts llmOpts) (string, error) {
 	endpoint := rawURL
 	if !strings.Contains(endpoint, "/api/") {
@@ -109,10 +132,16 @@ func completeOllama(rawURL, model, prompt string, opts llmOpts) (string, error) 
 	if predict <= 0 {
 		predict = 400
 	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = ollamaTimeout()
+	}
+	think := ollamaThink()
 	body, _ := json.Marshal(ollamaGenerateRequest{
 		Model:  model,
 		Prompt: prompt,
 		Stream: false,
+		Think:  &think,
 		Format: opts.Format,
 		Stop:   opts.Stop,
 		Options: map[string]any{
@@ -121,12 +150,21 @@ func completeOllama(rawURL, model, prompt string, opts llmOpts) (string, error) 
 			"num_predict":    predict,
 		},
 	})
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 300 * time.Second}
+	client := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+			ResponseHeaderTimeout: timeout,
+			IdleConnTimeout:       30 * time.Second,
+		},
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -149,8 +187,17 @@ func completeOllama(rawURL, model, prompt string, opts llmOpts) (string, error) 
 	return parsed.Response, nil
 }
 
-func (s *store) askAI(userID string) askResult {
+func (s *store) askAI(userID string, overlay bool) askResult {
 	base := s.advise(userID)
+	if base.Needs == nil {
+		base.Needs = []string{}
+	}
+	if base.Suggestions == nil {
+		base.Suggestions = []pickSuggestion{}
+	}
+	if !overlay {
+		return base
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"rosterNeeds": base.Needs,
 		"suggestions": base.Suggestions,
@@ -158,8 +205,9 @@ func (s *store) askAI(userID string) askResult {
 		"manager":     base.For,
 	})
 	prompt := "You are a 2QB fantasy football draft assistant. Using this JSON, pick one player and explain in 2 short sentences why, considering both keeper value and this-season value, and that extra RBs/WRs who cannot start are wasted. Return JSON {\"name\": \"\", \"narrative\": \"\"} only.\n" + string(payload)
-	narrative, err := completeLLM(prompt)
+	narrative, err := completeLLMOpts(prompt, llmOpts{Format: "json", Predict: 80, Timeout: 12 * time.Second})
 	if err != nil || narrative == "" {
+		log.Printf("ask overlay: %v", err)
 		return base
 	}
 	var parsed struct {
