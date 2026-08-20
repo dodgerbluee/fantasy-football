@@ -1,0 +1,10 @@
+.git
+.github
+web/node_modules
+web/dist
+data/manual.json
+data/players-nfl.json
+.env
+*.md
+dev.sh
+.DS_Store

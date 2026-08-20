@@ -1,0 +1,16 @@
+services:
+  board:
+    image: ghcr.io/dodgerbluee/fantasy-football:latest
+    build: .
+    container_name: chopper-board
+    restart: unless-stopped
+    ports:
+      - "8791:8791"
+    environment:
+      PORT: "8791"
+      OLLAMA_URL: ${OLLAMA_URL:-http://192.168.69.7:11434/api/generate}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma4:26b}
+      AI_PROVIDER: ${AI_PROVIDER:-ollama}
+      SLEEPER_LEAGUE_ID: ${SLEEPER_LEAGUE_ID:-1389347096515059712}
+      SLEEPER_DRAFT_ID: ${SLEEPER_DRAFT_ID:-1389347096515059713}
+      SLEEPER_USER_ID: ${SLEEPER_USER_ID:-739209772242522112}
