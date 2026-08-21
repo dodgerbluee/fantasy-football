@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var draftIDPat = regexp.MustCompile(`\d{12,}`)
@@ -90,7 +93,9 @@ func refreshMock(st *store, client *sleeperClient, draftID string, events *hub) 
 		users = fetched
 	}
 	if st.applyMock(draft, users, picks) {
-		raw, _ := json.Marshal(st.snapshot())
+		snap := st.snapshot()
+		st.rememberMock(snap)
+		raw, _ := json.Marshal(snap)
 		events.broadcast(raw)
 		n := 0
 		for _, p := range picks {
@@ -269,4 +274,157 @@ func readMockID(rBody []byte, queryID string) string {
 		return parseDraftID(body.Mock)
 	}
 	return ""
+}
+
+type mockHistoryEntry struct {
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	Season    string    `json:"season,omitempty"`
+	Status    string    `json:"status"`
+	PickCount int       `json:"pickCount"`
+	YouLetter string    `json:"youLetter,omitempty"`
+	YouScore  float64   `json:"youScore,omitempty"`
+	SavedAt   time.Time `json:"savedAt"`
+}
+
+type mockHistoryFile struct {
+	Mocks []mockHistoryEntry `json:"mocks"`
+}
+
+func (s *store) mocksPath() string {
+	if s.settingsPath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.settingsPath), "mocks.json")
+}
+
+func (s *store) mockHistory() []mockHistoryEntry {
+	path := s.mocksPath()
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return []mockHistoryEntry{}
+	}
+	var file mockHistoryFile
+	if json.Unmarshal(raw, &file) != nil || file.Mocks == nil {
+		return []mockHistoryEntry{}
+	}
+	return file.Mocks
+}
+
+func (s *store) rememberMock(snap boardSnapshot) {
+	id := parseDraftID(snap.DraftID)
+	if !snap.Mock || id == "" {
+		return
+	}
+	path := s.mocksPath()
+	if path == "" {
+		return
+	}
+	entry := mockHistoryEntry{
+		ID:        id,
+		Title:     snap.LeagueName,
+		Season:    snap.Season,
+		Status:    snap.DraftStatus,
+		PickCount: snap.PickCount,
+		SavedAt:   time.Now(),
+	}
+	if entry.Title == "" {
+		entry.Title = "Mock draft"
+	}
+	prev := s.mockHistory()
+	keptLetter, keptScore := "", 0.0
+	rest := make([]mockHistoryEntry, 0, len(prev))
+	for _, row := range prev {
+		if row.ID == id {
+			keptLetter, keptScore = row.YouLetter, row.YouScore
+			continue
+		}
+		rest = append(rest, row)
+	}
+	if entry.YouLetter == "" {
+		entry.YouLetter = keptLetter
+		entry.YouScore = keptScore
+	}
+	next := append([]mockHistoryEntry{entry}, rest...)
+	if len(next) > 40 {
+		next = next[:40]
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	raw, err := json.MarshalIndent(mockHistoryFile{Mocks: next}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, raw, 0o644)
+}
+
+func (s *store) rememberMockGrade(report gradeReport) {
+	if !report.Mock {
+		return
+	}
+	id := parseDraftID(report.DraftID)
+	if id == "" {
+		return
+	}
+	var you teamCard
+	for _, t := range report.Teams {
+		if t.IsYou {
+			you = t
+			break
+		}
+	}
+	if you.UserID == "" && len(report.Teams) > 0 {
+		you = report.Teams[0]
+	}
+	path := s.mocksPath()
+	if path == "" {
+		return
+	}
+	next := s.mockHistory()
+	found := false
+	for i, row := range next {
+		if row.ID != id {
+			continue
+		}
+		next[i].YouLetter = you.Grade.Letter
+		next[i].YouScore = you.Grade.Score
+		next[i].SavedAt = time.Now()
+		if report.Title != "" {
+			next[i].Title = report.Title
+		}
+		found = true
+		break
+	}
+	if !found {
+		return
+	}
+	raw, err := json.MarshalIndent(mockHistoryFile{Mocks: next}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, raw, 0o644)
+}
+
+func (s *store) forgetMock(id string) {
+	id = parseDraftID(id)
+	if id == "" {
+		return
+	}
+	path := s.mocksPath()
+	if path == "" {
+		return
+	}
+	next := make([]mockHistoryEntry, 0)
+	for _, row := range s.mockHistory() {
+		if row.ID != id {
+			next = append(next, row)
+		}
+	}
+	raw, err := json.MarshalIndent(mockHistoryFile{Mocks: next}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, raw, 0o644)
 }

@@ -3,6 +3,7 @@ web/node_modules/
 web/dist/
 data/manual.json
 data/settings.json
+data/mocks.json
 data/players-nfl.json
 *.exe
 .DS_Store
