@@ -23,6 +23,7 @@ COPY --from=build --chown=nonroot:nonroot /empty /app/data
 ENV PORT=8791 \
     OLLAMA_URL=http://192.168.69.7:11434/api/generate \
     OLLAMA_MODEL=gemma4:26b \
+    OLLAMA_TIMEOUT=90 \
     AI_PROVIDER=ollama
 EXPOSE 8791
 USER nonroot:nonroot

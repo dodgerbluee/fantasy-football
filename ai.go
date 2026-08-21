@@ -63,10 +63,12 @@ type llmOpts struct {
 	Predict int
 	Stop    []string
 	Timeout time.Duration
+	Label   string
 }
 
 type ollamaGenerateResponse struct {
 	Response string `json:"response"`
+	Done     bool   `json:"done"`
 	Error    string `json:"error,omitempty"`
 }
 
@@ -105,17 +107,24 @@ func completeLLMOpts(prompt string, opts llmOpts) (string, error) {
 }
 
 func ollamaTimeout() time.Duration {
-	sec := 20
-	if v := env("OLLAMA_TIMEOUT", "20"); v != "" {
+	sec := 90
+	if v := env("OLLAMA_TIMEOUT", "90"); v != "" {
 		fmt.Sscanf(v, "%d", &sec)
 	}
-	if sec < 3 {
-		sec = 3
+	if sec < 10 {
+		sec = 10
 	}
-	if sec > 45 {
-		sec = 45
+	if sec > 300 {
+		sec = 300
 	}
 	return time.Duration(sec) * time.Second
+}
+
+func overlayWorkers() int {
+	if useOpenAI() {
+		return 2
+	}
+	return 1
 }
 
 func ollamaThink() bool {
@@ -136,11 +145,15 @@ func completeOllama(rawURL, model, prompt string, opts llmOpts) (string, error) 
 	if timeout <= 0 {
 		timeout = ollamaTimeout()
 	}
+	label := strings.TrimSpace(opts.Label)
+	if label == "" {
+		label = model
+	}
 	think := ollamaThink()
 	body, _ := json.Marshal(ollamaGenerateRequest{
 		Model:  model,
 		Prompt: prompt,
-		Stream: false,
+		Stream: true,
 		Think:  &think,
 		Format: opts.Format,
 		Stop:   opts.Stop,
@@ -150,6 +163,10 @@ func completeOllama(rawURL, model, prompt string, opts llmOpts) (string, error) 
 			"num_predict":    predict,
 		},
 	})
+	started := time.Now()
+	log.Printf("ollama start %s model=%s timeout=%s prompt=%dB", label, model, timeout, len(prompt))
+	stopWait := logWhileWaiting(label, timeout)
+	defer stopWait()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -167,24 +184,78 @@ func completeOllama(rawURL, model, prompt string, opts llmOpts) (string, error) 
 	}
 	res, err := client.Do(req)
 	if err != nil {
+		log.Printf("ollama fail %s after %s: %v", label, time.Since(started).Truncate(time.Millisecond), err)
 		return "", err
 	}
 	defer res.Body.Close()
-	raw, err := io.ReadAll(res.Body)
-	if err != nil {
-		return "", err
-	}
+	log.Printf("ollama headers %s status=%s after %s", label, res.Status, time.Since(started).Truncate(time.Millisecond))
 	if res.StatusCode >= 300 {
+		raw, _ := io.ReadAll(res.Body)
 		return "", fmt.Errorf("ollama %s: %s", res.Status, truncate(string(raw), 200))
 	}
-	var parsed ollamaGenerateResponse
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	text, err := readOllamaStream(res.Body, label, started)
+	if err != nil {
+		log.Printf("ollama fail %s after %s: %v", label, time.Since(started).Truncate(time.Millisecond), err)
 		return "", err
 	}
-	if parsed.Error != "" {
-		return "", fmt.Errorf("ollama: %s", parsed.Error)
+	log.Printf("ollama done %s after %s bytes=%d", label, time.Since(started).Truncate(time.Millisecond), len(text))
+	return text, nil
+}
+
+func logWhileWaiting(label string, timeout time.Duration) func() {
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				elapsed := time.Since(start).Truncate(time.Second)
+				remain := timeout - elapsed
+				if remain < 0 {
+					remain = 0
+				}
+				log.Printf("ollama waiting %s elapsed=%s remain=%s", label, elapsed, remain)
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
+}
+
+func readOllamaStream(r io.Reader, label string, started time.Time) (string, error) {
+	dec := json.NewDecoder(r)
+	var out strings.Builder
+	first := true
+	for {
+		var chunk ollamaGenerateResponse
+		if err := dec.Decode(&chunk); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return "", err
+		}
+		if chunk.Error != "" {
+			return "", fmt.Errorf("ollama: %s", chunk.Error)
+		}
+		if chunk.Response != "" {
+			if first {
+				log.Printf("ollama first token %s after %s", label, time.Since(started).Truncate(time.Millisecond))
+				first = false
+			}
+			out.WriteString(chunk.Response)
+		}
+		if chunk.Done {
+			break
+		}
 	}
-	return parsed.Response, nil
+	if out.Len() == 0 {
+		return "", fmt.Errorf("empty ollama response")
+	}
+	return out.String(), nil
 }
 
 func (s *store) askAI(userID string, overlay bool) askResult {
@@ -205,7 +276,7 @@ func (s *store) askAI(userID string, overlay bool) askResult {
 		"manager":     base.For,
 	})
 	prompt := "You are a 2QB fantasy football draft assistant. Using this JSON, pick one player and explain in 2 short sentences why, considering both keeper value and this-season value, and that extra RBs/WRs who cannot start are wasted. Return JSON {\"name\": \"\", \"narrative\": \"\"} only.\n" + string(payload)
-	narrative, err := completeLLMOpts(prompt, llmOpts{Format: "json", Predict: 80, Timeout: 12 * time.Second})
+	narrative, err := completeLLMOpts(prompt, llmOpts{Format: "json", Predict: 80, Label: "ask"})
 	if err != nil || narrative == "" {
 		log.Printf("ask overlay: %v", err)
 		return base
@@ -253,10 +324,15 @@ func (s *store) gradeWithAI() gradeReport {
 		reason string
 		score  float64
 		err    error
+		took   time.Duration
 	}
 	n := len(report.Teams)
+	workers := overlayWorkers()
+	src, model := llmSource()
+	start := time.Now()
+	log.Printf("ai overlay start teams=%d source=%s model=%s timeout=%s workers=%d", n, src, model, ollamaTimeout(), workers)
 	ch := make(chan overlay, n)
-	sem := make(chan struct{}, 2)
+	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	for i, team := range report.Teams {
 		wg.Add(1)
@@ -264,8 +340,10 @@ func (s *store) gradeWithAI() gradeReport {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			t0 := time.Now()
+			log.Printf("ai overlay %s: generating", team.Name)
 			reason, score, err := gradeOneTeam(team)
-			ch <- overlay{i: i, reason: reason, score: score, err: err}
+			ch <- overlay{i: i, reason: reason, score: score, err: err, took: time.Since(t0)}
 		}(i, team)
 	}
 	go func() {
@@ -274,13 +352,16 @@ func (s *store) gradeWithAI() gradeReport {
 	}()
 	failed := 0
 	for item := range ch {
+		name := report.Teams[item.i].Name
 		if item.err != nil {
 			failed++
-			log.Printf("ai overlay %s: %v", report.Teams[item.i].Name, item.err)
+			log.Printf("ai overlay %s: failed after %s: %v", name, item.took.Round(time.Millisecond), item.err)
 			continue
 		}
+		log.Printf("ai overlay %s: ok in %s", name, item.took.Round(time.Millisecond))
 		applyOverlay(&report.Teams[item.i], item.reason, item.score)
 	}
+	log.Printf("ai overlay done elapsed=%s ok=%d failed=%d", time.Since(start).Round(time.Millisecond), n-failed, failed)
 	if n > 0 && failed == n {
 		report.AIError = "AI overlay failed. Formula grades are live."
 	} else if failed > 0 {
@@ -316,7 +397,7 @@ func gradeOneTeam(team teamCard) (string, float64, error) {
 Example: {"score":80.5,"reason":"Late-round Herbert is a steal but there is no WR."}
 Formula score is ` + fmt.Sprintf("%.1f", team.Grade.Score) + `. Move it by at most 8. Reason: one plain sentence, 20 words max.
 ` + string(payload)
-	raw, err := completeLLMOpts(prompt, llmOpts{Format: "json", Predict: 120})
+	raw, err := completeLLMOpts(prompt, llmOpts{Format: "json", Predict: 120, Label: team.Name})
 	if err != nil {
 		return "", 0, err
 	}
