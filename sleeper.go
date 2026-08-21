@@ -83,6 +83,18 @@ type sleeperLeague struct {
 	TotalTeams      int               `json:"total_rosters"`
 	RosterPositions []string          `json:"roster_positions"`
 	Metadata        map[string]string `json:"metadata"`
+	Settings        map[string]any    `json:"settings"`
+}
+
+type sleeperRoster struct {
+	RosterID int      `json:"roster_id"`
+	OwnerID  string   `json:"owner_id"`
+	Players  []string `json:"players"`
+}
+
+type sleeperMatchupRow struct {
+	RosterID  int `json:"roster_id"`
+	MatchupID int `json:"matchup_id"`
 }
 
 type sleeperDraft struct {

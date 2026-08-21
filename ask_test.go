@@ -31,7 +31,7 @@ func TestAskWithoutOverlaySkipsLLM(t *testing.T) {
 	}))
 	defer srv.Close()
 	t.Setenv("OLLAMA_URL", srv.URL+"/api/generate")
-	st := newStore(nil, defaultYouUserID, t.TempDir()+"/manual.json")
+	st := newStore(nil, defaultYouUserID, t.TempDir()+"/manual.json", t.TempDir()+"/settings.json", nil, "")
 	start := time.Now()
 	got := st.askAI("", false)
 	if time.Since(start) > 200*time.Millisecond {

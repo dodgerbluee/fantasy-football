@@ -82,6 +82,12 @@ type resolvedPlayer struct {
 	SeasonRank  int
 	Keeper3D    float64
 	Season3D    float64
+	Bye         int
+	Games       int
+	SeasonProj  float64
+	Floor       float64
+	Ceiling     float64
+	Injury      float64
 }
 
 func (s *store) slots() []string {
@@ -132,6 +138,18 @@ func (s *store) lookup(sleeperID string) resolvedPlayer {
 			if list.id == "season" {
 				out.SeasonRank = row.Rank
 				out.Season3D = row.Value3D
+				out.Bye = row.Bye
+				out.Games = row.Games
+				out.SeasonProj = row.Consensus
+				if out.SeasonProj == 0 {
+					out.SeasonProj = row.Proj1
+				}
+				out.Floor = row.Floor
+				out.Ceiling = row.Ceiling
+				out.Injury = injuryRate(row.InjuryRisk)
+			}
+			if out.Bye == 0 && row.Bye > 0 {
+				out.Bye = row.Bye
 			}
 		}
 	}
@@ -212,7 +230,7 @@ func (s *store) teamsLocked(picks []sleeperPick) []teamCard {
 			UserID:   id,
 			Name:     displayName(user),
 			TeamName: teamName(user),
-			Avatar:   avatarURL(user.Avatar),
+			Avatar:   userAvatar(user),
 			Slot:     s.slotOf(id),
 			IsYou:    s.ownerIsYou(id, owned),
 			Players:  assigned,
@@ -559,6 +577,9 @@ func (s *store) gradeReport() gradeReport {
 		Teams:     live,
 		Timeline:  timeline,
 		YouUserID: s.youUserID,
+		Title:     s.league.Name,
+		DraftID:   s.draft.DraftID,
+		Mock:      s.mockBySlot,
 		AISource:  aiModel(),
 	}
 }
@@ -575,7 +596,7 @@ func (s *store) timelineLocked(_ []teamCard) []timelinePoint {
 		byRound[p.Round] = append(byRound[p.Round], p)
 	}
 	points := []timelinePoint{{
-		Label:    "Pre-draft",
+		Label:    "0",
 		Round:    0,
 		Complete: true,
 		Scores:   scoresByUser(s.teamsLocked(keepersOnly)),
@@ -585,6 +606,12 @@ func (s *store) timelineLocked(_ []teamCard) []timelinePoint {
 	seen := map[string]bool{}
 	for _, p := range keepersOnly {
 		seen[p.PlayerID] = true
+	}
+	last := 0
+	for r := 1; r <= rounds; r++ {
+		if countNonEmpty(byRound[r]) > 0 {
+			last = r
+		}
 	}
 	for r := 1; r <= rounds; r++ {
 		added := 0
@@ -596,13 +623,13 @@ func (s *store) timelineLocked(_ []teamCard) []timelinePoint {
 			seen[p.PlayerID] = true
 			added++
 		}
-		complete := countNonEmpty(byRound[r]) >= teams
-		if !complete && added == 0 {
+		complete := teams > 0 && countNonEmpty(byRound[r]) >= teams
+		if added == 0 && r > last {
 			break
 		}
-		label := "Round " + strconv.Itoa(r)
-		if !complete {
-			label += " (live)"
+		label := strconv.Itoa(r)
+		if !complete && added > 0 {
+			label += "*"
 		}
 		points = append(points, timelinePoint{
 			Label:    label,
@@ -610,9 +637,6 @@ func (s *store) timelineLocked(_ []teamCard) []timelinePoint {
 			Complete: complete,
 			Scores:   scoresByUser(s.teamsLocked(running)),
 		})
-		if !complete {
-			break
-		}
 	}
 	return points
 }
@@ -696,9 +720,21 @@ func settingsInt(m map[string]any, key string) int {
 	}
 }
 
+func userAvatar(u sleeperUser) string {
+	id := strings.TrimSpace(u.Avatar)
+	if id == "" && u.Metadata != nil {
+		id = strings.TrimSpace(u.Metadata["avatar"])
+	}
+	return avatarURL(id)
+}
+
 func avatarURL(id string) string {
+	id = strings.TrimSpace(id)
 	if id == "" {
 		return ""
 	}
-	return "https://sleepercdn.com/avatars/thumbs/" + id
+	if strings.HasPrefix(id, "http://") || strings.HasPrefix(id, "https://") {
+		return id
+	}
+	return "https://sleepercdn.com/avatars/" + id
 }

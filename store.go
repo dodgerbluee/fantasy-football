@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -20,24 +22,36 @@ type playerList struct {
 }
 
 type boardSnapshot struct {
-	LeagueName    string       `json:"leagueName"`
-	LeagueID      string       `json:"leagueId"`
-	DraftID       string       `json:"draftId"`
-	DraftStatus   string       `json:"draftStatus"`
-	DraftType     string       `json:"draftType"`
-	Season        string       `json:"season"`
-	StartTime     *int64       `json:"startTime"`
-	OnTheClock    string       `json:"onTheClock"`
-	OnTheClockID  string       `json:"onTheClockId"`
-	CurrentPickNo int          `json:"currentPickNo"`
-	PickCount     int          `json:"pickCount"`
-	KeeperCount   int          `json:"keeperCount"`
-	YouUserID     string       `json:"youUserId"`
-	UpdatedAt     time.Time    `json:"updatedAt"`
-	LastPick      *ranking     `json:"lastPick,omitempty"`
-	Lists         []playerList `json:"lists"`
-	Mock          bool         `json:"mock"`
-	Model         string       `json:"model"`
+	LeagueName     string         `json:"leagueName"`
+	LeagueID       string         `json:"leagueId"`
+	AvatarURL      string         `json:"avatarUrl,omitempty"`
+	DraftID        string         `json:"draftId"`
+	DraftStatus    string         `json:"draftStatus"`
+	DraftType      string         `json:"draftType"`
+	Season         string         `json:"season"`
+	StartTime      *int64         `json:"startTime"`
+	OnTheClock     string         `json:"onTheClock"`
+	OnTheClockID   string         `json:"onTheClockId"`
+	CurrentPickNo  int            `json:"currentPickNo"`
+	PickCount      int            `json:"pickCount"`
+	KeeperCount    int            `json:"keeperCount"`
+	YouUserID      string         `json:"youUserId"`
+	UpdatedAt      time.Time      `json:"updatedAt"`
+	LastPick       *ranking       `json:"lastPick,omitempty"`
+	Lists          []playerList   `json:"lists"`
+	Mock           bool           `json:"mock"`
+	Model          string         `json:"model"`
+	Leagues        []leagueEntry  `json:"leagues,omitempty"`
+	ActiveLeagueID string         `json:"activeLeagueId,omitempty"`
+	Managers       []boardManager `json:"managers,omitempty"`
+}
+
+type boardManager struct {
+	UserID   string `json:"userId"`
+	Name     string `json:"name"`
+	TeamName string `json:"teamName"`
+	IsYou    bool   `json:"isYou"`
+	Slot     int    `json:"slot,omitempty"`
 }
 
 type namedList struct {
@@ -47,26 +61,29 @@ type namedList struct {
 }
 
 type store struct {
-	mu            sync.RWMutex
-	lists         []namedList
-	picks         map[string]sleeperPick
-	pickList      []sleeperPick
-	users         map[string]sleeperUser
-	league        sleeperLeague
-	draft         sleeperDraft
-	manualSleeper map[string]bool
-	manualIDs     map[string]bool
-	updatedAt     time.Time
-	youUserID     string
-	manualPath    string
-	fingerprint   string
-	mockBySlot    bool
-	mockDraftID   string
-	homeLeague    sleeperLeague
-	userCache     map[string]sleeperUser
+	mu             sync.RWMutex
+	lists          []namedList
+	picks          map[string]sleeperPick
+	pickList       []sleeperPick
+	users          map[string]sleeperUser
+	league         sleeperLeague
+	draft          sleeperDraft
+	manualSleeper  map[string]bool
+	manualIDs      map[string]bool
+	updatedAt      time.Time
+	youUserID      string
+	manualPath     string
+	settingsPath   string
+	fingerprint    string
+	mockBySlot     bool
+	mockDraftID    string
+	homeLeague     sleeperLeague
+	userCache      map[string]sleeperUser
+	leagues        []leagueEntry
+	activeLeagueID string
 }
 
-func newStore(lists []namedList, youUserID, manualPath string) *store {
+func newStore(lists []namedList, youUserID, manualPath, settingsPath string, seedLeagues []string, seedDraft string) *store {
 	s := &store{
 		lists:         lists,
 		picks:         map[string]sleeperPick{},
@@ -76,14 +93,16 @@ func newStore(lists []namedList, youUserID, manualPath string) *store {
 		manualIDs:     map[string]bool{},
 		youUserID:     youUserID,
 		manualPath:    manualPath,
+		settingsPath:  settingsPath,
 		userCache:     map[string]sleeperUser{},
 	}
 	s.loadManual()
+	s.loadSettings(seedLeagues, seedDraft)
 	return s
 }
 
 func (s *store) apply(league sleeperLeague, draft sleeperDraft, users []sleeperUser, picks []sleeperPick) bool {
-	fp := draft.Status + "|" + league.Metadata["on_the_clock_user_id"] + "|" + league.Metadata["current_pick_no"]
+	fp := league.LeagueID + "|" + draft.DraftID + "|" + draft.Status + "|" + league.Metadata["on_the_clock_user_id"] + "|" + league.Metadata["current_pick_no"]
 	for _, p := range picks {
 		fp += fmt.Sprintf("|%d:%s:%s", p.PickNo, p.PlayerID, p.PickedBy)
 	}
@@ -97,9 +116,7 @@ func (s *store) apply(league sleeperLeague, draft sleeperDraft, users []sleeperU
 	}
 	s.fingerprint = fp
 	s.league = league
-	if league.LeagueID != "" && len(league.RosterPositions) > 0 {
-		s.homeLeague = league
-	}
+	s.homeLeague = league
 	s.draft = draft
 	s.mockBySlot = false
 	s.users = map[string]sleeperUser{}
@@ -265,25 +282,48 @@ func (s *store) snapshot() boardSnapshot {
 	if s.mockBySlot && s.draft.Season != "" {
 		season = s.draft.Season
 	}
+	managers := make([]boardManager, 0, len(s.users))
+	for id, user := range s.users {
+		if id == "" || strings.EqualFold(user.DisplayName, "homelanderai") {
+			continue
+		}
+		managers = append(managers, boardManager{
+			UserID:   id,
+			Name:     displayName(user),
+			TeamName: teamName(user),
+			IsYou:    id == s.youUserID,
+			Slot:     s.slotOf(id),
+		})
+	}
+	sort.Slice(managers, func(i, j int) bool {
+		if managers[i].Slot != managers[j].Slot && managers[i].Slot > 0 && managers[j].Slot > 0 {
+			return managers[i].Slot < managers[j].Slot
+		}
+		return managers[i].Name < managers[j].Name
+	})
 	return boardSnapshot{
-		LeagueName:    s.league.Name,
-		LeagueID:      s.league.LeagueID,
-		DraftID:       s.draft.DraftID,
-		DraftStatus:   status,
-		DraftType:     s.draft.Type,
-		Season:        season,
-		StartTime:     s.draft.StartTime,
-		OnTheClock:    onClock,
-		OnTheClockID:  onClockID,
-		CurrentPickNo: pickNo,
-		PickCount:     len(s.picks),
-		KeeperCount:   keepers,
-		YouUserID:     s.youUserID,
-		UpdatedAt:     s.updatedAt,
-		LastPick:      last,
-		Lists:         outLists,
-		Mock:          s.mockBySlot,
-		Model:         aiModel(),
+		LeagueName:     s.league.Name,
+		LeagueID:       s.league.LeagueID,
+		AvatarURL:      avatarURL(s.league.Avatar),
+		DraftID:        s.draft.DraftID,
+		DraftStatus:    status,
+		DraftType:      s.draft.Type,
+		Season:         season,
+		StartTime:      s.draft.StartTime,
+		OnTheClock:     onClock,
+		OnTheClockID:   onClockID,
+		CurrentPickNo:  pickNo,
+		PickCount:      len(s.picks),
+		KeeperCount:    keepers,
+		YouUserID:      s.youUserID,
+		UpdatedAt:      s.updatedAt,
+		LastPick:       last,
+		Lists:          outLists,
+		Mock:           s.mockBySlot,
+		Model:          aiModel(),
+		Leagues:        append([]leagueEntry{}, s.leagues...),
+		ActiveLeagueID: s.activeLeagueID,
+		Managers:       managers,
 	}
 }
 

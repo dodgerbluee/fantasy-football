@@ -40,6 +40,8 @@ type PlayerList = {
 
 type Board = {
   leagueName: string;
+  leagueId?: string;
+  avatarUrl?: string;
   draftStatus: string;
   draftType: string;
   season: string;
@@ -56,6 +58,15 @@ type Board = {
   mock?: boolean;
   draftId?: string;
   model?: string;
+  leagues?: LeagueEntry[];
+  activeLeagueId?: string;
+};
+
+type LeagueEntry = {
+  id: string;
+  name?: string;
+  draftId?: string;
+  season?: string;
 };
 
 type TeamPlayer = {
@@ -128,15 +139,175 @@ type AskResult = {
   narrative: string;
 };
 
+type SimPlayerRow = {
+  sleeperId: string;
+  name: string;
+  position: string;
+  team: string;
+  logoUrl?: string;
+  headshotUrl?: string;
+  bye: number;
+  proj: number;
+  sim: number;
+  started: boolean;
+  opp?: string;
+  home?: boolean;
+};
+
+type SimSide = {
+  userId: string;
+  name: string;
+  teamName: string;
+  isYou: boolean;
+  proj: number;
+  sim: number;
+  players: SimPlayerRow[];
+};
+
+type SimGame = {
+  week: number;
+  playoff?: boolean;
+  home: SimSide;
+  away: SimSide;
+  winnerId: string;
+};
+
+type SimStanding = {
+  userId: string;
+  name: string;
+  teamName: string;
+  isYou: boolean;
+  wins: number;
+  losses: number;
+  ties: number;
+  pf: number;
+  pa: number;
+  seed: number;
+  playoff: boolean;
+};
+
+type SimHeadline = {
+  userId: string;
+  name: string;
+  teamName: string;
+  count: number;
+  rate: number;
+};
+
+type SimReport = {
+  weeks: number;
+  playoffTeams: number;
+  playoffWeek: number;
+  source: string;
+  aiSource?: string;
+  aiNote?: string;
+  expected: boolean;
+  schedule: SimGame[];
+  standings: SimStanding[];
+  playoffs: SimGame[];
+  champion: SimHeadline;
+  last: SimHeadline;
+  review?: {
+    runs: number;
+    champion: SimHeadline;
+    last: SimHeadline;
+    narrative?: string;
+    teams: {
+      userId: string;
+      name: string;
+      teamName: string;
+      isYou: boolean;
+      avgWins: number;
+      avgPF: number;
+      titles: number;
+      lasts: number;
+      playoffs: number;
+      titlePct: number;
+      lastPct: number;
+    }[];
+  };
+};
+
 const POSITIONS = ["ALL", "QB", "RB", "WR", "TE", "FLEX", "K", "DEF"] as const;
 const POSITION_FILTERS = ["QB", "RB", "WR", "TE", "K", "DEF"] as const;
 const FLEX_POS = ["RB", "WR", "TE"] as const;
 type PosFilter = (typeof POSITION_FILTERS)[number];
+
+const NFL_ALIAS: Record<string, string> = { JAC: "JAX", LVR: "LV", LA: "LAR", WSH: "WAS" };
+const NFL_TEAMS: Record<string, string[]> = {
+  ARI: ["arizona", "cardinals"],
+  ATL: ["atlanta", "falcons"],
+  BAL: ["baltimore", "ravens"],
+  BUF: ["buffalo", "bills"],
+  CAR: ["carolina", "panthers"],
+  CHI: ["chicago", "bears"],
+  CIN: ["cincinnati", "bengals"],
+  CLE: ["cleveland", "browns"],
+  DAL: ["dallas", "cowboys"],
+  DEN: ["denver", "broncos"],
+  DET: ["detroit", "lions"],
+  GB: ["green bay", "packers"],
+  HOU: ["houston", "texans"],
+  IND: ["indianapolis", "colts"],
+  JAX: ["jacksonville", "jaguars", "jac"],
+  KC: ["kansas city", "chiefs"],
+  LAC: ["chargers", "los angeles chargers"],
+  LAR: ["rams", "los angeles rams"],
+  LV: ["las vegas", "raiders", "oakland"],
+  MIA: ["miami", "dolphins"],
+  MIN: ["minnesota", "vikings"],
+  NE: ["new england", "patriots"],
+  NO: ["new orleans", "saints"],
+  NYG: ["ny giants", "giants", "new york giants"],
+  NYJ: ["ny jets", "jets", "new york jets"],
+  PHI: ["philadelphia", "eagles"],
+  PIT: ["pittsburgh", "steelers"],
+  SEA: ["seattle", "seahawks"],
+  SF: ["san francisco", "49ers", "niners"],
+  TB: ["tampa", "tampa bay", "buccaneers", "bucs"],
+  TEN: ["tennessee", "titans"],
+  WAS: ["washington", "commanders", "wsh"],
+};
+
+function canonNFL(abbr: string) {
+  const u = (abbr || "").trim().toUpperCase();
+  return NFL_ALIAS[u] || u;
+}
+
+function nflTeamFromQuery(q: string) {
+  const raw = q.trim().toLowerCase();
+  if (!raw) return "";
+  const canon = canonNFL(raw);
+  if (NFL_TEAMS[canon]) return canon;
+  for (const [abbr, names] of Object.entries(NFL_TEAMS)) {
+    if (names.includes(raw)) return abbr;
+  }
+  return "";
+}
+
+function matchesSearch(player: Player, q: string) {
+  if (!q) return true;
+  const teamQ = nflTeamFromQuery(q);
+  if (teamQ) return canonNFL(player.team) === teamQ;
+  const hay = [
+    player.name,
+    player.position,
+    player.pickedByName,
+    player.fantasyTeam,
+    player.team,
+  ]
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(q);
+}
+
 const VIEWS = [
   { id: "board", name: "Board" },
   { id: "teams", name: "Teams" },
   { id: "grades", name: "Grades" },
+  { id: "season", name: "Season" },
 ] as const;
+type ViewId = (typeof VIEWS)[number]["id"] | "settings";
 
 type Scheme = "formula" | "ai";
 
@@ -161,9 +332,11 @@ function hasAI(grades: GradeReport | null) {
 
 function mergeAI(next: GradeReport, prev: GradeReport | null): GradeReport {
   if (!prev) return next;
+  if (prev.draftId && next.draftId && prev.draftId !== next.draftId) return next;
   const old = new Map(prev.teams.map((team) => [team.userId, team.grade]));
   return {
     ...next,
+    timeline: next.timeline,
     aiSource: next.aiSource || prev.aiSource,
     aiError: next.aiError || prev.aiError,
     teams: next.teams.map((team) => {
@@ -230,9 +403,9 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [positions, setPositions] = useState<PosFilter[]>([...POSITION_FILTERS]);
   const [hideTaken, setHideTaken] = useState(true);
-  const [listId, setListId] = useState("keeper");
+  const [listId, setListId] = useState("season");
   const [pending, setPending] = useState<Player | null>(null);
-  const [view, setView] = useState<(typeof VIEWS)[number]["id"]>("board");
+  const [view, setView] = useState<ViewId>("board");
   const [ask, setAsk] = useState<AskResult | null>(null);
   const [asking, setAsking] = useState(false);
   const [grades, setGrades] = useState<GradeReport | null>(null);
@@ -242,6 +415,11 @@ export default function App() {
   const [scheme, setScheme] = useState<Scheme>("formula");
   const [mockId, setMockId] = useState("");
   const watchingRef = useRef<"mock" | "league" | null>(null);
+  const leagueKeyRef = useRef("");
+  const gradesReqRef = useRef(0);
+  const [sim, setSim] = useState<SimReport | null>(null);
+  const [simming, setSimming] = useState(false);
+  const [simWeek, setSimWeek] = useState(1);
 
   function applyBoard(data: Board) {
     setBoard((prev) => {
@@ -255,6 +433,7 @@ export default function App() {
       if (
         prev &&
         prev.draftId === data.draftId &&
+        (prev.leagueId || "") === (data.leagueId || "") &&
         !!prev.mock === !!data.mock &&
         data.pickCount < prev.pickCount
       ) {
@@ -278,21 +457,24 @@ export default function App() {
     }
   }
 
-  async function loadGrades() {
-    setGrading(true);
+  async function loadGrades(silent = false) {
+    const req = ++gradesReqRef.current;
+    if (!silent) setGrading(true);
     try {
-      const res = await fetch("/api/grades");
+      const res = await fetch("/api/grades", { cache: "no-store" });
       if (!res.ok) throw new Error(await res.text());
       const data = (await res.json()) as GradeReport;
+      if (req !== gradesReqRef.current) return;
       setGrades((prev) => mergeAI(data, prev));
       if (!openTeam && data.teams.length) {
         const you = data.teams.find((t) => t.isYou) || data.teams[0];
         setOpenTeam(you.userId);
       }
     } catch (err) {
+      if (req !== gradesReqRef.current) return;
       setError(err instanceof Error ? err.message : "Could not grade draft");
     } finally {
-      setGrading(false);
+      if (req === gradesReqRef.current && !silent) setGrading(false);
     }
   }
 
@@ -311,6 +493,28 @@ export default function App() {
       setError(err instanceof Error ? err.message : "AI grading failed");
     } finally {
       setAiGrading(false);
+    }
+  }
+
+  async function loadSim(runs: number, nextScheme: Scheme = scheme) {
+    setSimming(true);
+    try {
+      const ai = nextScheme === "ai" ? "&ai=1" : "";
+      const method = runs > 0 ? "POST" : "GET";
+      const res = await fetch(`/api/sim?runs=${runs}${ai}`, {
+        method,
+        cache: "no-store",
+        signal: nextScheme === "ai" ? AbortSignal.timeout(120000) : undefined,
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const data = (await res.json()) as SimReport;
+      setSim(data);
+      const weeks = Array.from(new Set(data.schedule.map((g) => g.week)));
+      if (weeks.length && !weeks.includes(simWeek)) setSimWeek(weeks[0]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Season sim failed");
+    } finally {
+      setSimming(false);
     }
   }
 
@@ -359,7 +563,7 @@ export default function App() {
       setGrades(null);
       setOpenTeam(null);
       setError("");
-      if (view === "teams" || view === "grades") void loadGrades();
+      if (view === "teams" || view === "grades") void loadGrades(true);
     } catch (err) {
       watchingRef.current = null;
       setError(err instanceof Error ? err.message : "Could not watch mock");
@@ -380,11 +584,11 @@ export default function App() {
       });
       if (!res.ok) throw new Error(await res.text());
       applyBoard((await res.json()) as Board);
-      setListId("keeper");
+      setListId("season");
       setGrades(null);
       setOpenTeam(null);
       setError("");
-      if (view === "teams" || view === "grades") void loadGrades();
+      if (view === "teams" || view === "grades") void loadGrades(true);
     } catch (err) {
       watchingRef.current = null;
       setError(err instanceof Error ? err.message : "Could not return to league");
@@ -393,8 +597,77 @@ export default function App() {
     }
   }
 
+  async function applyLeagueBoard(data: Board) {
+    watchingRef.current = "league";
+    applyBoard(data);
+    setGrades(null);
+    setSim(null);
+    setOpenTeam(null);
+    setError("");
+    if (view === "teams" || view === "grades") void loadGrades(true);
+    if (view === "season") void loadSim(0);
+  }
+
+  async function selectLeague(id: string) {
+    if (!id) return;
+    if (id === board?.activeLeagueId && !board?.mock) return;
+    setRefreshing(true);
+    try {
+      const res = await fetch("/api/leagues", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ select: id }),
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(await res.text());
+      applyLeagueBoard((await res.json()) as Board);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not switch league");
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  async function addLeague(raw: string) {
+    const id = raw.trim();
+    if (!id) return;
+    setRefreshing(true);
+    try {
+      const res = await fetch("/api/leagues", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(await res.text());
+      applyLeagueBoard((await res.json()) as Board);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add league");
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  async function removeLeague(id: string) {
+    if ((board?.leagues?.length || 0) <= 1) return;
+    setRefreshing(true);
+    try {
+      const res = await fetch(`/api/leagues?id=${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(await res.text());
+      applyLeagueBoard((await res.json()) as Board);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove league");
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
   function selectScheme(next: Scheme) {
     setScheme(next);
+    if (view === "season") void loadSim(0, next);
   }
 
   useEffect(() => {
@@ -421,8 +694,26 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if ((view === "teams" || view === "grades") && !grades && !grading) void loadGrades();
-  }, [view]);
+    if (!board) return;
+    if (view === "teams" || view === "grades") void loadGrades(true);
+    if (view === "season" && !sim && !simming) void loadSim(0);
+  }, [view, board?.pickCount, board?.lastPick?.sleeperId, board?.draftId, board?.mock]);
+
+  useEffect(() => {
+    if (!board) return;
+    const key = `${board.activeLeagueId || board.leagueId || ""}:${board.draftId || ""}:${board.mock ? "m" : "l"}`;
+    if (!leagueKeyRef.current) {
+      leagueKeyRef.current = key;
+      return;
+    }
+    if (leagueKeyRef.current === key) return;
+    leagueKeyRef.current = key;
+    setGrades(null);
+    setSim(null);
+    setOpenTeam(null);
+    if (view === "teams" || view === "grades") void loadGrades(true);
+    if (view === "season") void loadSim(0);
+  }, [board?.activeLeagueId, board?.leagueId, board?.draftId, board?.mock, view]);
 
   async function confirmPending() {
     const player = pending;
@@ -485,12 +776,7 @@ export default function App() {
       if (hideTaken && player.taken) return false;
       if (!positions.includes(player.position as PosFilter)) return false;
       if (!q) return true;
-      return (
-        player.name.toLowerCase().includes(q) ||
-        player.team.toLowerCase().includes(q) ||
-        player.position.toLowerCase().includes(q) ||
-        (player.pickedByName || "").toLowerCase().includes(q)
-      );
+      return matchesSearch(player, q);
     });
   }, [active, hideTaken, positions, query]);
 
@@ -500,14 +786,33 @@ export default function App() {
     <div className="app">
       <div className="glow" />
       <header className="top">
+        <div className="top-row">
         <div className="brand">
-          <div className="mark">CC</div>
+          <div className="mark">
+            {board?.avatarUrl ? <img src={board.avatarUrl} alt="" /> : "CC"}
+          </div>
           <div>
           <p className="kicker">
             Sleeper · {board?.season || "2026"} · {board?.draftType || "snake"}
             {board?.mock ? " · Mock" : ""}
           </p>
           <h1>{board?.leagueName || "Chopper Crashers League"}</h1>
+          {(board?.leagues?.length || 0) > 0 ? (
+            <label className="league-pick">
+              <span>League</span>
+              <select
+                value={board?.activeLeagueId || board?.leagueId || ""}
+                disabled={refreshing}
+                onChange={(e) => void selectLeague(e.target.value)}
+              >
+                {(board?.leagues || []).map((row) => (
+                  <option key={row.id} value={row.id}>
+                    {row.name || row.id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           </div>
         </div>
         <div className="status">
@@ -532,28 +837,42 @@ export default function App() {
           <button className="refresh" onClick={() => void load(true)} disabled={refreshing}>
             {refreshing ? "Syncing" : "Refresh"}
           </button>
-        </div>
-      </header>
-
-      <div className="lists">
-        {VIEWS.map((item) => (
-          <button key={item.id} className={view === item.id ? "on" : ""} onClick={() => setView(item.id)}>
-            {item.name}
+          <button
+            type="button"
+            className={`ghost icon-btn ${view === "settings" ? "on" : ""}`}
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => setView("settings")}
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.03 7.03 0 0 0-1.63-.94l-.36-2.54A.5.5 0 0 0 13.9 2h-3.8a.5.5 0 0 0-.5.42l-.36 2.54c-.6.24-1.15.55-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.8 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94L2.92 14.52a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.4.31.6.22l2.39-.96c.48.39 1.03.7 1.63.94l.36 2.54c.05.24.26.42.5.42h3.8c.24 0 .45-.18.5-.42l.36-2.54c.6-.24 1.15-.55 1.63-.94l2.39.96c.22.09.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2Z"
+              />
+            </svg>
           </button>
-        ))}
-        {view !== "board" ? (
-          <div className="scheme" role="radiogroup" aria-label="Grading scheme">
-            <label className={scheme === "formula" ? "on" : ""}>
-              <input type="radio" name="scheme-top" checked={scheme === "formula"} onChange={() => selectScheme("formula")} />
-              Formula
-            </label>
-            <label className={scheme === "ai" ? "on" : ""}>
-              <input type="radio" name="scheme-top" checked={scheme === "ai"} onChange={() => selectScheme("ai")} />
-              {board?.model || "AI"}
-            </label>
-          </div>
-        ) : null}
-      </div>
+        </div>
+        </div>
+        <nav className="views">
+          {VIEWS.map((item) => (
+            <button key={item.id} className={view === item.id ? "on" : ""} onClick={() => setView(item.id)}>
+              {item.name}
+            </button>
+          ))}
+          {view === "teams" || view === "grades" || view === "season" ? (
+            <div className="scheme" role="radiogroup" aria-label="Grading scheme">
+              <label className={scheme === "formula" ? "on" : ""}>
+                <input type="radio" name="scheme-top" checked={scheme === "formula"} onChange={() => selectScheme("formula")} />
+                Formula
+              </label>
+              <label className={scheme === "ai" ? "on" : ""}>
+                <input type="radio" name="scheme-top" checked={scheme === "ai"} onChange={() => selectScheme("ai")} />
+                {board?.model || "AI"}
+              </label>
+            </div>
+          ) : null}
+        </nav>
+      </header>
 
       {view !== "board" && error ? <p className="error">{error}</p> : null}
 
@@ -621,7 +940,7 @@ export default function App() {
             </div>
           ) : null}
 
-          <div className="lists">
+          <div className="list-bar">
             {(board?.lists ?? []).map((list) => (
               <button
                 key={list.id}
@@ -651,7 +970,7 @@ export default function App() {
               className="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search player, team, manager"
+              placeholder="Search player or NFL team"
             />
             <label className="toggle">
               <input
@@ -749,6 +1068,28 @@ export default function App() {
           model={board?.model}
         />
       ) : null}
+      {view === "season" ? (
+        <SeasonView
+          sim={sim}
+          simming={simming}
+          week={simWeek}
+          onWeek={setSimWeek}
+          scheme={scheme}
+          model={board?.model}
+          onSimulate={() => void loadSim(1)}
+          onTen={() => void loadSim(10)}
+        />
+      ) : null}
+      {view === "settings" ? (
+        <SettingsView
+          leagues={board?.leagues || []}
+          activeId={board?.activeLeagueId || board?.leagueId || ""}
+          busy={refreshing}
+          onSelect={(id) => void selectLeague(id)}
+          onAdd={(id) => void addLeague(id)}
+          onRemove={(id) => void removeLeague(id)}
+        />
+      ) : null}
 
       {pending ? (
         <div className="modal" onClick={() => setPending(null)}>
@@ -820,9 +1161,12 @@ function TeamsView({
       {selected && shown ? (
         <div className="roster">
           <div className="roster-head">
-            <div>
+            <div className="roster-who">
+              {selected.avatar ? <img className="roster-pfp" src={selected.avatar} alt="" /> : null}
+              <div>
               <p className="kicker">{selected.isYou ? "Your roster" : `Slot ${selected.slot || "—"}`} · {scheme === "ai" && hasAI(grades) ? model || grades.aiSource || "AI" : "Formula"}</p>
               <h2>{selected.teamName || selected.name}</h2>
+              </div>
             </div>
             <div className="letter">{shown.letter}</div>
           </div>
@@ -1000,6 +1344,83 @@ function errorLine(grades: GradeReport | null, scheme: Scheme, aiGrading: boolea
   return null;
 }
 
+function SettingsView({
+  leagues,
+  activeId,
+  busy,
+  onSelect,
+  onAdd,
+  onRemove,
+}: {
+  leagues: LeagueEntry[];
+  activeId: string;
+  busy: boolean;
+  onSelect: (id: string) => void;
+  onAdd: (id: string) => void;
+  onRemove: (id: string) => void;
+}) {
+  const [raw, setRaw] = useState("");
+  return (
+    <section className="settings">
+      <div className="board-head">
+        <div>
+          <p className="kicker">Sleeper</p>
+          <h2>Leagues</h2>
+          <p>
+            Seeded from <code>SLEEPER_LEAGUE_ID</code> (comma-separated). The active league drives the board,
+            draft grade history chart, and season sim.
+          </p>
+        </div>
+      </div>
+      <ul className="league-list">
+        {leagues.map((row) => {
+          const active = row.id === activeId;
+          return (
+            <li key={row.id} className={active ? "on" : ""}>
+              <button type="button" className="league-select" onClick={() => onSelect(row.id)} disabled={busy}>
+                <strong>{row.name || row.id}</strong>
+                <small>
+                  {row.season ? `${row.season} · ` : ""}
+                  {row.id}
+                  {active ? " · active" : ""}
+                </small>
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy || leagues.length <= 1}
+                onClick={() => onRemove(row.id)}
+              >
+                Remove
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      <form
+        className="mock-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const value = raw.trim();
+          if (!value) return;
+          onAdd(value);
+          setRaw("");
+        }}
+      >
+        <input
+          value={raw}
+          onChange={(e) => setRaw(e.target.value)}
+          placeholder="League ID or Sleeper URL"
+          disabled={busy}
+        />
+        <button type="submit" className="refresh" disabled={busy || !raw.trim()}>
+          {busy ? "Saving" : "Add league"}
+        </button>
+      </form>
+    </section>
+  );
+}
+
 function GradeChart({
   grades,
   focusId,
@@ -1049,8 +1470,8 @@ function GradeChart({
           );
         })}
         {points.map((pt, i) => (
-          <text key={pt.label} x={xs[i]} y={height - 10} textAnchor="middle" fill="#8d93a6" fontSize="11">
-            {pt.label.replace(" (live)", "*")}
+          <text key={pt.round} x={xs[i]} y={height - 10} textAnchor="middle" fill="#8d93a6" fontSize="11">
+            {pt.label}
           </text>
         ))}
       </svg>
@@ -1071,5 +1492,203 @@ function GradeChart({
         ))}
       </div>
     </div>
+  );
+}
+
+function record(row: SimStanding) {
+  return row.ties ? `${row.wins}-${row.losses}-${row.ties}` : `${row.wins}-${row.losses}`;
+}
+
+function sideName(side: SimSide) {
+  return side.teamName || side.name;
+}
+
+function SeasonView({
+  sim,
+  simming,
+  week,
+  onWeek,
+  scheme,
+  model,
+  onSimulate,
+  onTen,
+}: {
+  sim: SimReport | null;
+  simming: boolean;
+  week: number;
+  onWeek: (week: number) => void;
+  scheme: Scheme;
+  model?: string;
+  onSimulate: () => void;
+  onTen: () => void;
+}) {
+  const weeks = Array.from(new Set((sim?.schedule ?? []).map((g) => g.week))).sort((a, b) => a - b);
+  const games = (sim?.schedule ?? []).filter((g) => g.week === week);
+  const [openGame, setOpenGame] = useState<string | null>(null);
+  const aiName = sim?.aiSource || model || "AI";
+  return (
+    <div className="season">
+      <div className="grade-bar">
+        <div>
+          <p>
+            Weekly scores vs that week's NFL opponent, adjusted to DST vs league-average, Chopper lineup, Sleeper schedule.
+            {scheme === "ai" ? ` ${aiName} then predicts each fantasy matchup.` : " Switch to AI to have Gemma predict each matchup."}
+          </p>
+        </div>
+        <div className="grade-actions">
+          <button className="ghost" onClick={onSimulate} disabled={simming}>
+            {simming ? "Simulating…" : "Simulate"}
+          </button>
+          <button className="refresh" onClick={onTen} disabled={simming}>
+            {simming ? "Simulating…" : "10x simulate"}
+          </button>
+        </div>
+      </div>
+      {sim?.aiNote ? <p className="needs">{sim.aiNote}</p> : null}
+      {sim?.review ? (
+        <section className="sim-review">
+          <div className="sim-headlines">
+            <article className="sim-hl win">
+              <p className="kicker">Winner · {sim.review.runs} runs</p>
+              <strong>{sim.review.champion.teamName || sim.review.champion.name}</strong>
+              <em>{sim.review.champion.count}/{sim.review.runs} titles · {sim.review.champion.rate.toFixed(0)}%</em>
+            </article>
+            <article className="sim-hl lose">
+              <p className="kicker">Loser · last place</p>
+              <strong>{sim.review.last.teamName || sim.review.last.name}</strong>
+              <em>{sim.review.last.count}/{sim.review.runs} last · {sim.review.last.rate.toFixed(0)}%</em>
+            </article>
+          </div>
+          {sim.review.narrative ? <p className="reason">{sim.review.narrative}</p> : null}
+          <table className="sim-table">
+            <thead>
+              <tr>
+                <th>Team</th>
+                <th>Avg W</th>
+                <th>Avg PF</th>
+                <th>Titles</th>
+                <th>Playoffs</th>
+                <th>Last</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sim.review.teams.map((row) => (
+                <tr key={row.userId} className={row.isYou ? "you" : ""}>
+                  <td>{row.teamName || row.name}</td>
+                  <td>{row.avgWins.toFixed(1)}</td>
+                  <td>{row.avgPF.toFixed(1)}</td>
+                  <td>{row.titles} · {row.titlePct.toFixed(0)}%</td>
+                  <td>{row.playoffs}</td>
+                  <td>{row.lasts} · {row.lastPct.toFixed(0)}%</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      ) : null}
+      {!sim && simming ? <p className="foot">Projecting the season…</p> : null}
+      {sim ? (
+        <>
+          <section className="metrics">
+            <Metric label="Projected champ" value={sim.champion.teamName || sim.champion.name || "—"} />
+            <Metric label="Last place" value={sim.last.teamName || sim.last.name || "—"} />
+            <Metric label="Playoff field" value={sim.playoffTeams} />
+            <Metric label="Mode" value={sim.expected ? "Mean" : "Sim"} />
+          </section>
+          <div className="lists">
+            {weeks.map((w) => (
+              <button key={w} className={week === w ? "on" : ""} onClick={() => onWeek(w)}>
+                Wk {w}
+              </button>
+            ))}
+          </div>
+          <div className="sim-games">
+            {games.map((game) => {
+              const key = `${game.week}-${game.home.userId}-${game.away.userId}`;
+              const open = openGame === key;
+              return (
+                <article key={key} className={`sim-game ${open ? "open" : ""}`}>
+                  <button type="button" className="sim-match" onClick={() => setOpenGame(open ? null : key)}>
+                    <SimTeamSide side={game.away} winner={game.winnerId === game.away.userId} expected={!!sim.expected} />
+                    <span className="sim-at">@</span>
+                    <SimTeamSide side={game.home} winner={game.winnerId === game.home.userId} expected={!!sim.expected} />
+                  </button>
+                  {open ? (
+                    <div className="sim-players">
+                      <SimRoster side={game.away} expected={!!sim.expected} />
+                      <SimRoster side={game.home} expected={!!sim.expected} />
+                    </div>
+                  ) : null}
+                </article>
+              );
+            })}
+          </div>
+          <h3 className="sim-sub">Standings</h3>
+          <table className="sim-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Team</th>
+                <th>Rec</th>
+                <th>PF</th>
+                <th>PA</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sim.standings.map((row) => (
+                <tr key={row.userId} className={`${row.isYou ? "you" : ""} ${row.playoff ? "playoff" : ""}`}>
+                  <td>{row.seed}</td>
+                  <td>{row.teamName || row.name}{row.playoff ? " · PO" : ""}</td>
+                  <td>{record(row)}</td>
+                  <td>{row.pf.toFixed(1)}</td>
+                  <td>{row.pa.toFixed(1)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {sim.playoffs.length ? (
+            <>
+              <h3 className="sim-sub">Playoffs</h3>
+              <div className="sim-games">
+                {sim.playoffs.map((game) => (
+                  <article key={`p-${game.week}-${game.home.userId}`} className="sim-game">
+                    <div className="sim-match">
+                      <SimTeamSide side={game.away} winner={game.winnerId === game.away.userId} expected={!!sim.expected} />
+                      <span className="sim-at">Wk {game.week}</span>
+                      <SimTeamSide side={game.home} winner={game.winnerId === game.home.userId} expected={!!sim.expected} />
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function SimTeamSide({ side, winner, expected }: { side: SimSide; winner: boolean; expected: boolean }) {
+  const pts = expected ? side.proj : side.sim;
+  return (
+    <span className={`sim-side ${winner ? "win" : ""} ${side.isYou ? "you" : ""}`}>
+      <b>{sideName(side)}</b>
+      <em>{pts.toFixed(1)}</em>
+    </span>
+  );
+}
+
+function SimRoster({ side, expected }: { side: SimSide; expected: boolean }) {
+  return (
+    <ol className="sim-roster">
+      <li className="kicker">{sideName(side)}</li>
+      {side.players.map((p) => (
+        <li key={p.sleeperId} className={p.started ? "" : "bench"}>
+          <span>{p.position}</span>
+          <strong>{p.name}{p.opp ? ` vs ${p.opp}` : p.bye ? " bye" : ""}</strong>
+          <em>{(expected ? p.proj : p.sim).toFixed(1)}</em>
+        </li>
+      ))}
+    </ol>
   );
 }
