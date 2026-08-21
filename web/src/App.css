@@ -325,6 +325,27 @@ h1 {
   border-color: var(--text);
 }
 
+.mock-shell {
+  margin: 16px 0 8px;
+}
+
+.mock-banner {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: flex-end;
+  margin-bottom: 12px;
+}
+
+.mock-banner h2 {
+  margin: 0;
+}
+
+.mock-empty {
+  color: var(--muted);
+  padding: 12px;
+}
+
 .lists {
   display: flex;
   gap: 8px;

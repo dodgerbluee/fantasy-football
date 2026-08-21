@@ -187,13 +187,19 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/grades", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("ai") == "1" {
-			writeJSON(w, st.gradeWithAI())
+			report := st.gradeWithAI()
+			st.rememberMockGrade(report)
+			writeJSON(w, report)
 			return
 		}
-		writeJSON(w, st.gradeReport())
+		report := st.gradeReport()
+		st.rememberMockGrade(report)
+		writeJSON(w, report)
 	})
 	mux.HandleFunc("/api/grades/ai", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, st.gradeWithAI())
+		report := st.gradeWithAI()
+		st.rememberMockGrade(report)
+		writeJSON(w, report)
 	})
 	mux.HandleFunc("/api/watch", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -217,6 +223,22 @@ func main() {
 		raw, _ := json.Marshal(st.snapshot())
 		events.broadcast(raw)
 		writeJSON(w, st.snapshot())
+	})
+	mux.HandleFunc("/api/mocks", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, st.mockHistory())
+		case http.MethodDelete:
+			id := parseDraftID(r.URL.Query().Get("id"))
+			if id == "" {
+				http.Error(w, "mock id required", http.StatusBadRequest)
+				return
+			}
+			st.forgetMock(id)
+			writeJSON(w, st.mockHistory())
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
 	})
 	mux.HandleFunc("/api/mock", func(w http.ResponseWriter, r *http.Request) {
 		id := parseDraftID(r.URL.Query().Get("id"))

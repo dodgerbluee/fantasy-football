@@ -307,7 +307,25 @@ const VIEWS = [
   { id: "grades", name: "Grades" },
   { id: "season", name: "Season" },
 ] as const;
-type ViewId = (typeof VIEWS)[number]["id"] | "settings";
+type ViewId = (typeof VIEWS)[number]["id"] | "settings" | "mocks";
+type MockPane = "hub" | "board" | "teams" | "grades" | "season";
+const MOCK_PANES = [
+  { id: "board", name: "Board" },
+  { id: "teams", name: "Teams" },
+  { id: "grades", name: "Grades" },
+  { id: "season", name: "Season" },
+] as const;
+
+type MockEntry = {
+  id: string;
+  title: string;
+  season?: string;
+  status: string;
+  pickCount: number;
+  youLetter?: string;
+  youScore?: number;
+  savedAt: string;
+};
 
 type Scheme = "formula" | "ai";
 
@@ -406,6 +424,8 @@ export default function App() {
   const [listId, setListId] = useState("season");
   const [pending, setPending] = useState<Player | null>(null);
   const [view, setView] = useState<ViewId>("board");
+  const [mockPane, setMockPane] = useState<MockPane>("hub");
+  const [mockHistory, setMockHistory] = useState<MockEntry[]>([]);
   const [ask, setAsk] = useState<AskResult | null>(null);
   const [asking, setAsking] = useState(false);
   const [grades, setGrades] = useState<GradeReport | null>(null);
@@ -415,6 +435,10 @@ export default function App() {
   const [scheme, setScheme] = useState<Scheme>("formula");
   const [mockId, setMockId] = useState("");
   const watchingRef = useRef<"mock" | "league" | null>(null);
+  const viewRef = useRef<ViewId>("board");
+  const mockPaneRef = useRef<MockPane>("hub");
+  viewRef.current = view;
+  mockPaneRef.current = mockPane;
   const leagueKeyRef = useRef("");
   const gradesReqRef = useRef(0);
   const [sim, setSim] = useState<SimReport | null>(null);
@@ -559,11 +583,15 @@ export default function App() {
       if (!res.ok) throw new Error(await res.text());
       const data = (await res.json()) as Board;
       applyBoard(data);
+      setMockId(id);
       setListId("season");
       setGrades(null);
+      setSim(null);
       setOpenTeam(null);
       setError("");
-      if (view === "teams" || view === "grades") void loadGrades(true);
+      setView("mocks");
+      setMockPane("board");
+      void loadMockHistory();
     } catch (err) {
       watchingRef.current = null;
       setError(err instanceof Error ? err.message : "Could not watch mock");
@@ -586,9 +614,9 @@ export default function App() {
       applyBoard((await res.json()) as Board);
       setListId("season");
       setGrades(null);
+      setSim(null);
       setOpenTeam(null);
       setError("");
-      if (view === "teams" || view === "grades") void loadGrades(true);
     } catch (err) {
       watchingRef.current = null;
       setError(err instanceof Error ? err.message : "Could not return to league");
@@ -597,9 +625,46 @@ export default function App() {
     }
   }
 
+  async function loadMockHistory() {
+    try {
+      const res = await fetch("/api/mocks", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      setMockHistory(Array.isArray(data) ? (data as MockEntry[]) : []);
+    } catch {
+      /* hub can render empty */
+    }
+  }
+
+  async function goPrimary(next: ViewId) {
+    if (next !== "mocks" && (board?.mock || watchingRef.current === "mock")) {
+      await watchLeague();
+    }
+    setView(next);
+    if (next === "mocks") setMockPane("hub");
+  }
+
+  async function closeMock() {
+    setMockPane("hub");
+    await watchLeague();
+    void loadMockHistory();
+  }
+
+  async function forgetMock(id: string) {
+    if (board?.mock && (board.draftId === id || mockId === id)) {
+      await closeMock();
+    }
+    const res = await fetch(`/api/mocks?id=${encodeURIComponent(id)}`, { method: "DELETE", cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      setMockHistory(Array.isArray(data) ? (data as MockEntry[]) : []);
+    }
+  }
+
   async function applyLeagueBoard(data: Board) {
     watchingRef.current = "league";
     applyBoard(data);
+    setView("board");
     setGrades(null);
     setSim(null);
     setOpenTeam(null);
@@ -667,7 +732,8 @@ export default function App() {
 
   function selectScheme(next: Scheme) {
     setScheme(next);
-    if (view === "season") void loadSim(0, next);
+    const p = view === "mocks" ? mockPane : view;
+    if (p === "season") void loadSim(0, next);
   }
 
   useEffect(() => {
@@ -695,9 +761,11 @@ export default function App() {
 
   useEffect(() => {
     if (!board) return;
-    if (view === "teams" || view === "grades") void loadGrades(true);
-    if (view === "season" && !sim && !simming) void loadSim(0);
-  }, [view, board?.pickCount, board?.lastPick?.sleeperId, board?.draftId, board?.mock]);
+    const pane = view === "mocks" ? mockPane : view;
+    if (pane === "teams" || pane === "grades") void loadGrades(true);
+    if (pane === "season" && !sim && !simming) void loadSim(0);
+    if (view === "mocks") void loadMockHistory();
+  }, [view, mockPane, board?.pickCount, board?.lastPick?.sleeperId, board?.draftId, board?.mock]);
 
   useEffect(() => {
     if (!board) return;
@@ -740,6 +808,8 @@ export default function App() {
   }
 
   const active = board?.lists.find((list) => list.id === listId) ?? board?.lists[0];
+  const pane = view === "mocks" ? mockPane : view;
+  const inMock = view === "mocks" && mockPane !== "hub" && Boolean(board?.mock);
   function allPositionsOn() {
     return POSITION_FILTERS.every((pos) => positions.includes(pos));
   }
@@ -794,7 +864,7 @@ export default function App() {
           <div>
           <p className="kicker">
             Sleeper · {board?.season || "2026"} · {board?.draftType || "snake"}
-            {board?.mock ? " · Mock" : ""}
+            {inMock ? " · Mock" : ""}
           </p>
           <h1>{board?.leagueName || "Chopper Crashers League"}</h1>
           {(board?.leagues?.length || 0) > 0 ? (
@@ -839,10 +909,28 @@ export default function App() {
           </button>
           <button
             type="button"
+            className={`ghost icon-btn ${view === "mocks" ? "on" : ""}`}
+            aria-label="Mocks"
+            title="Mocks"
+            onClick={() => {
+              setView("mocks");
+              if (!board?.mock) setMockPane("hub");
+              void loadMockHistory();
+            }}
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v11a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17.5v-11ZM7 8v2h10V8H7Zm0 4v2h6v-2H7Z"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
             className={`ghost icon-btn ${view === "settings" ? "on" : ""}`}
             aria-label="Settings"
             title="Settings"
-            onClick={() => setView("settings")}
+            onClick={() => void goPrimary("settings")}
           >
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
               <path
@@ -854,12 +942,12 @@ export default function App() {
         </div>
         </div>
         <nav className="views">
-          {VIEWS.map((item) => (
-            <button key={item.id} className={view === item.id ? "on" : ""} onClick={() => setView(item.id)}>
+        {VIEWS.map((item) => (
+            <button key={item.id} className={view === item.id ? "on" : ""} onClick={() => void goPrimary(item.id)}>
               {item.name}
             </button>
           ))}
-          {view === "teams" || view === "grades" || view === "season" ? (
+          {pane === "teams" || pane === "grades" || pane === "season" ? (
             <div className="scheme" role="radiogroup" aria-label="Grading scheme">
               <label className={scheme === "formula" ? "on" : ""}>
                 <input type="radio" name="scheme-top" checked={scheme === "formula"} onChange={() => selectScheme("formula")} />
@@ -874,7 +962,44 @@ export default function App() {
         </nav>
       </header>
 
-      {view !== "board" && error ? <p className="error">{error}</p> : null}
+      {view !== "board" && view !== "mocks" && error ? <p className="error">{error}</p> : null}
+
+      {view === "mocks" && mockPane === "hub" ? (
+        <MocksHub
+          input={mockId}
+          onInput={setMockId}
+          busy={refreshing}
+          error={error}
+          history={mockHistory}
+          onOpen={(id) => void watchMock(id)}
+          onForget={(id) => void forgetMock(id)}
+        />
+      ) : null}
+
+      {inMock ? (
+        <div className="mock-shell">
+          <div className="mock-banner">
+            <div>
+              <p className="kicker">Mock draft · {statusLabel(board?.draftStatus || "")}</p>
+              <h2>{board?.leagueName || "Mock"}</h2>
+            </div>
+            <button type="button" className="ghost" onClick={() => void closeMock()}>
+              All mocks
+            </button>
+          </div>
+          <div className="list-bar">
+            {MOCK_PANES.map((item) => (
+              <button
+                key={item.id}
+                className={mockPane === item.id ? "on" : ""}
+                onClick={() => setMockPane(item.id)}
+              >
+                {item.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {ask ? (
         <section className="ask">
@@ -900,7 +1025,7 @@ export default function App() {
         </section>
       ) : null}
 
-      {view === "board" ? (
+      {pane === "board" && (view === "board" || inMock) ? (
         <>
           <section className="metrics">
             <Metric label="Available" value={active?.available ?? "—"} />
@@ -908,28 +1033,6 @@ export default function App() {
             <Metric label="Keepers" value={board?.keeperCount ?? "—"} />
             <Metric label="Sleeper picks" value={board?.pickCount ?? "—"} />
           </section>
-
-          <form
-            className="mock-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void watchMock();
-            }}
-          >
-            <input
-              value={mockId}
-              onChange={(e) => setMockId(e.target.value)}
-              placeholder="Sleeper mock draft ID or URL"
-            />
-            <button type="submit" className="ghost" disabled={refreshing}>
-              {refreshing && board?.mock ? "Watching…" : "Watch mock"}
-            </button>
-            {board?.mock ? (
-              <button type="button" className="ghost" onClick={() => void watchLeague()}>
-                Live league
-              </button>
-            ) : null}
-          </form>
 
           {board?.lastPick ? (
             <div className="ticker">
@@ -1048,10 +1151,10 @@ export default function App() {
         </>
       ) : null}
 
-      {view === "teams" ? (
+      {pane === "teams" && (view === "teams" || inMock) ? (
         <TeamsView grades={grades} openTeam={openTeam} setOpenTeam={setOpenTeam} scheme={scheme} model={board?.model} />
       ) : null}
-      {view === "grades" ? (
+      {pane === "grades" && (view === "grades" || inMock) ? (
         <GradesView
           grades={grades}
           scheme={scheme}
@@ -1060,15 +1163,11 @@ export default function App() {
           onGrade={() => void loadGrades()}
           onGradeAI={() => void loadGradesWithAI()}
           leagueName={board?.leagueName || "Chopper Crashers League"}
-          mockId={mockId}
-          onMockId={setMockId}
-          onMock={() => void watchMock()}
-          onLive={() => void watchLeague()}
-          isMock={Boolean(board?.mock)}
+          isMock={inMock}
           model={board?.model}
         />
       ) : null}
-      {view === "season" ? (
+      {pane === "season" && (view === "season" || inMock) ? (
         <SeasonView
           sim={sim}
           simming={simming}
@@ -1219,10 +1318,6 @@ function GradesView({
   onGrade,
   onGradeAI,
   leagueName,
-  mockId,
-  onMockId,
-  onMock,
-  onLive,
   isMock,
   model,
 }: {
@@ -1233,10 +1328,6 @@ function GradesView({
   onGrade: () => void;
   onGradeAI: () => void;
   leagueName: string;
-  mockId: string;
-  onMockId: (id: string) => void;
-  onMock: () => void;
-  onLive: () => void;
   isMock: boolean;
   model?: string;
 }) {
@@ -1258,27 +1349,6 @@ function GradesView({
                 ? `${aiName} overlay on the formula.`
                 : `Formula until ${aiName} returns.`}
           </p>
-          <form
-            className="mock-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              onMock();
-            }}
-          >
-            <input
-              value={mockId}
-              onChange={(e) => onMockId(e.target.value)}
-              placeholder="Sleeper mock draft ID or URL"
-            />
-            <button type="submit" className="ghost" disabled={grading || aiGrading}>
-              {isMock ? "Switch mock" : "Watch mock"}
-            </button>
-            {isMock ? (
-              <button type="button" className="ghost" onClick={onLive}>
-                Live league
-              </button>
-            ) : null}
-          </form>
         </div>
         <div className="grade-actions">
           {scheme === "formula" ? (
@@ -1342,6 +1412,77 @@ function errorLine(grades: GradeReport | null, scheme: Scheme, aiGrading: boolea
   if (grades?.aiError) return <p className="needs">{grades.aiError}</p>;
   if (grades && !hasAI(grades)) return <p className="needs">Still showing Formula — {name} overlay did not land.</p>;
   return null;
+}
+
+function MocksHub({
+  input,
+  onInput,
+  busy,
+  error,
+  history,
+  onOpen,
+  onForget,
+}: {
+  input: string;
+  onInput: (id: string) => void;
+  busy: boolean;
+  error: string;
+  history: MockEntry[];
+  onOpen: (id: string) => void;
+  onForget: (id: string) => void;
+}) {
+  return (
+    <section className="settings">
+      <div className="board-head">
+        <div>
+          <p className="kicker">Practice</p>
+          <h2>Mock drafts</h2>
+          <p>Paste a Sleeper mock to use the same board, grades, and season tools. Finished mocks stay here to review.</p>
+        </div>
+      </div>
+      <form
+        className="mock-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          onOpen(input);
+        }}
+      >
+        <input
+          value={input}
+          onChange={(e) => onInput(e.target.value)}
+          placeholder="Sleeper mock draft ID or URL"
+          disabled={busy}
+        />
+        <button type="submit" className="refresh" disabled={busy || !input.trim()}>
+          {busy ? "Opening" : "Enter mock"}
+        </button>
+      </form>
+      {error ? <p className="error">{error}</p> : null}
+      <ul className="league-list">
+        {history.length === 0 ? (
+          <li className="mock-empty">No mocks saved yet.</li>
+        ) : (
+          history.map((row) => (
+            <li key={row.id}>
+              <button type="button" className="league-select" onClick={() => onOpen(row.id)} disabled={busy}>
+                <strong>{row.title || "Mock draft"}</strong>
+                <small>
+                  {statusLabel(row.status)}
+                  {row.season ? ` · ${row.season}` : ""}
+                  {row.pickCount ? ` · ${row.pickCount} picks` : ""}
+                  {row.youLetter ? ` · you ${row.youLetter}` : ""}
+                  {row.savedAt ? ` · ${new Date(row.savedAt).toLocaleString()}` : ""}
+                </small>
+              </button>
+              <button type="button" className="ghost" disabled={busy} onClick={() => onForget(row.id)}>
+                Remove
+              </button>
+            </li>
+          ))
+        )}
+      </ul>
+    </section>
+  );
 }
 
 function SettingsView({
