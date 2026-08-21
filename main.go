@@ -73,8 +73,8 @@ func (h *hub) broadcast(payload []byte) {
 func main() {
 	loadDotEnv()
 	dataDir := resolveDataDir()
-	leagueID := env("SLEEPER_LEAGUE_ID", defaultLeagueID)
-	draftID := env("SLEEPER_DRAFT_ID", defaultDraftID)
+	leagueIDs := splitIDs(env("SLEEPER_LEAGUE_ID", defaultLeagueID), defaultLeagueID)
+	seedDraft := env("SLEEPER_DRAFT_ID", defaultDraftID)
 	port := env("PORT", "8791")
 	pollEvery := 2 * time.Second
 
@@ -104,9 +104,10 @@ func main() {
 	keeper = matchPlayers(keeper, players)
 	season = matchPlayers(season, players)
 	st := newStore([]namedList{
-		{id: "keeper", name: "Keeper", rows: keeper},
 		{id: "season", name: "This season", rows: season},
-	}, youUserID, filepath.Join(dataDir, "manual.json"))
+		{id: "keeper", name: "Keeper", rows: keeper},
+	}, youUserID, filepath.Join(dataDir, "manual.json"), filepath.Join(dataDir, "settings.json"), leagueIDs, seedDraft)
+	st.hydrateLeagues(client)
 	events := newHub()
 	var refreshMu sync.Mutex
 
@@ -115,6 +116,10 @@ func main() {
 		defer refreshMu.Unlock()
 		if mockID := st.watchedID(); mockID != "" {
 			return refreshMock(st, client, mockID, events)
+		}
+		leagueID, draftID := st.activeIDs()
+		if leagueID == "" {
+			return fmt.Errorf("no league configured")
 		}
 		var league sleeperLeague
 		var draft sleeperDraft
@@ -126,6 +131,12 @@ func main() {
 		if draftID == "" {
 			draftID = league.DraftID
 		}
+		if draftID == "" {
+			var drafts []sleeperDraft
+			if err := client.get("/league/"+leagueID+"/drafts", &drafts); err == nil && len(drafts) > 0 {
+				draftID = drafts[0].DraftID
+			}
+		}
 		if err := client.get("/draft/"+draftID, &draft); err != nil {
 			return err
 		}
@@ -135,6 +146,7 @@ func main() {
 		if err := client.get("/draft/"+draftID+"/picks", &picks); err != nil {
 			return err
 		}
+		st.rememberLeague(league, draft)
 		if st.apply(league, draft, users, picks) {
 			raw, _ := json.Marshal(st.snapshot())
 			events.broadcast(raw)
@@ -145,9 +157,22 @@ func main() {
 	if err := refresh(); err != nil {
 		log.Fatalf("sleeper bootstrap: %v", err)
 	}
+	cfg := st.settingsSnapshot()
+	names := make([]string, 0, len(cfg.Leagues))
+	for _, row := range cfg.Leagues {
+		label := row.Name
+		if label == "" {
+			label = row.ID
+		}
+		if row.ID == cfg.Active {
+			label += " (active)"
+		}
+		names = append(names, label)
+	}
+	log.Printf("leagues: %s", strings.Join(names, ", "))
 	snap := st.snapshot()
 	log.Printf("board ready: keeper %d / season %d, sleeper taken %d",
-		len(snap.Lists[0].Players), len(snap.Lists[1].Players), snap.PickCount)
+		len(snap.Lists[1].Players), len(snap.Lists[0].Players), snap.PickCount)
 
 	go func() {
 		ticker := time.NewTicker(pollEvery)
@@ -229,6 +254,23 @@ func main() {
 		}
 		writeJSON(w, st.askAI(r.URL.Query().Get("user"), r.URL.Query().Get("overlay") == "1"))
 	})
+	mux.HandleFunc("/api/sim", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost && r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		runs := 0
+		if v := r.URL.Query().Get("runs"); v != "" {
+			fmt.Sscanf(v, "%d", &runs)
+		}
+		if r.Method == http.MethodPost && runs == 0 {
+			runs = 1
+		}
+		if runs > 25 {
+			runs = 25
+		}
+		writeJSON(w, st.simulateSeason(client, runs, r.URL.Query().Get("ai") == "1"))
+	})
 	mux.HandleFunc("/api/board", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("refresh") == "1" || st.watchedID() != "" {
 			if err := refresh(); err != nil {
@@ -236,6 +278,65 @@ func main() {
 			}
 		}
 		writeJSON(w, st.snapshot())
+	})
+	mux.HandleFunc("/api/leagues", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, st.settingsSnapshot())
+		case http.MethodPost:
+			var body struct {
+				ID     string `json:"id"`
+				Select string `json:"select"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if sel := parseLeagueID(body.Select); sel != "" {
+				if !st.selectLeague(sel) {
+					http.Error(w, "league not found", http.StatusNotFound)
+					return
+				}
+			} else {
+				id := parseLeagueID(body.ID)
+				if id == "" {
+					http.Error(w, "league id required", http.StatusBadRequest)
+					return
+				}
+				entry, err := client.resolveLeague(id)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadGateway)
+					return
+				}
+				if err := st.addLeague(entry); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
+			if err := refresh(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			raw, _ := json.Marshal(st.snapshot())
+			events.broadcast(raw)
+			writeJSON(w, st.snapshot())
+		case http.MethodDelete:
+			id := parseLeagueID(r.URL.Query().Get("id"))
+			if id == "" {
+				http.Error(w, "league id required", http.StatusBadRequest)
+				return
+			}
+			if err := st.removeLeague(id); err != nil {
+				http.Error(w, "keep at least one league", http.StatusBadRequest)
+				return
+			}
+			if err := refresh(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			raw, _ := json.Marshal(st.snapshot())
+			events.broadcast(raw)
+			writeJSON(w, st.snapshot())
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
 	})
 	mux.HandleFunc("/api/players/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -333,7 +434,7 @@ func main() {
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

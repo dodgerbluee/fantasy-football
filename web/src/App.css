@@ -24,11 +24,50 @@
 
 .top {
   display: flex;
+  flex-direction: column;
+  gap: 0;
+  align-items: stretch;
+  padding-bottom: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.top-row {
+  display: flex;
   justify-content: space-between;
   gap: 20px;
   align-items: flex-end;
-  padding-bottom: 22px;
-  border-bottom: 1px solid var(--line);
+  padding-bottom: 14px;
+}
+
+.views {
+  display: flex;
+  gap: 4px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin: 0;
+}
+
+.views > button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 10px 14px 12px;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.views > button.on {
+  color: var(--text);
+  background: transparent;
+  border-bottom-color: #ff5d66;
+}
+
+.views .scheme {
+  margin-left: auto;
+  margin-bottom: 8px;
 }
 
 .brand {
@@ -46,6 +85,14 @@
   background: linear-gradient(180deg, #ff5d66, #c81e28);
   font-weight: 700;
   letter-spacing: 0.04em;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .kicker {
@@ -60,6 +107,86 @@ h1 {
   margin: 0;
   font-size: 28px;
   letter-spacing: -0.04em;
+}
+
+.league-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.league-pick select {
+  border: 1px solid var(--line);
+  background: rgba(10, 12, 18, 0.8);
+  color: inherit;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font: inherit;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.settings {
+  margin-top: 18px;
+}
+
+.settings h2 {
+  margin: 0 0 8px;
+}
+
+.settings p {
+  margin: 0;
+  color: var(--muted);
+  max-width: 640px;
+}
+
+.settings code {
+  font-size: 0.95em;
+}
+
+.league-list {
+  list-style: none;
+  margin: 18px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.league-list li {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 8px 10px 8px 4px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.league-list li.on {
+  border-color: rgba(255, 93, 102, 0.45);
+}
+
+.league-select {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  text-align: left;
+  padding: 8px 10px;
+}
+
+.league-select small {
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .status {
@@ -172,6 +299,30 @@ h1 {
 .ticker em {
   color: var(--muted);
   font-style: normal;
+}
+
+.list-bar {
+  display: flex;
+  gap: 8px;
+  margin: 4px 0 14px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.list-bar button {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  padding: 10px 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.list-bar button.on {
+  background: var(--text);
+  color: #111;
+  border-color: var(--text);
 }
 
 .lists {
@@ -562,6 +713,19 @@ h1 {
   cursor: pointer;
 }
 
+.icon-btn {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+
+.icon-btn.on {
+  border-color: rgba(255, 93, 102, 0.55);
+  color: #ff8a90;
+}
+
 .ask {
   margin: 8px 0 18px;
   padding: 16px;
@@ -690,9 +854,27 @@ h1 {
 
 .team-chip img,
 .team-chip .dot {
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.roster-who {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.roster-pfp {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .roster-head h2 {
@@ -861,10 +1043,184 @@ h1 {
   line-height: 1.4;
 }
 
+.season .grade-bar {
+  margin-top: 8px;
+}
+
+.sim-review {
+  margin: 18px 0 8px;
+  display: grid;
+  gap: 14px;
+}
+
+.sim-headlines {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.sim-hl {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: rgba(10, 12, 18, 0.7);
+}
+
+.sim-hl.win {
+  border-color: rgba(124, 255, 178, 0.35);
+}
+
+.sim-hl.lose {
+  border-color: rgba(255, 93, 102, 0.35);
+}
+
+.sim-hl .kicker {
+  margin: 0;
+}
+
+.sim-hl strong {
+  display: block;
+  font-size: 18px;
+  letter-spacing: -0.03em;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.sim-hl em {
+  color: var(--muted);
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+
+.sim-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.sim-table th,
+.sim-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.sim-table th {
+  color: var(--muted);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-size: 11px;
+}
+
+.sim-table tr.you td {
+  color: #7cffb2;
+}
+
+.sim-table tr.playoff td:first-child {
+  color: var(--accent2);
+}
+
+.sim-sub {
+  margin: 22px 0 10px;
+  font-size: 16px;
+}
+
+.sim-games {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.sim-game {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.02);
+  overflow: hidden;
+}
+
+.sim-match {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: 10px;
+  align-items: center;
+  padding: 12px 14px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  text-align: inherit;
+}
+
+.sim-at {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.sim-side {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  align-items: baseline;
+}
+
+.sim-side.win b {
+  color: #7cffb2;
+}
+
+.sim-side em {
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.sim-side.win em {
+  color: #7cffb2;
+}
+
+.sim-players {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0;
+  border-top: 1px solid var(--line);
+}
+
+.sim-roster {
+  list-style: none;
+  margin: 0;
+  padding: 10px 14px 12px;
+}
+
+.sim-roster li {
+  display: grid;
+  grid-template-columns: 36px 1fr auto;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+}
+
+.sim-roster li.kicker {
+  display: block;
+  padding-bottom: 6px;
+}
+
+.sim-roster .bench {
+  opacity: 0.45;
+}
+
 @media (max-width: 820px) {
   .ask-grid,
   .team-nav,
-  .recap-grid {
+  .recap-grid,
+  .sim-headlines,
+  .sim-players {
     grid-template-columns: 1fr;
   }
 
@@ -877,5 +1233,9 @@ h1 {
   .scheme label {
     flex: 1;
     justify-content: center;
+  }
+
+  .views {
+    width: 100%;
   }
 }

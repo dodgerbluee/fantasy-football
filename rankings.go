@@ -26,6 +26,9 @@ type ranking struct {
 	Proj5        float64 `json:"proj5"`
 	ADP          string  `json:"adp"`
 	Value3D      float64 `json:"value3d"`
+	Games        int     `json:"games,omitempty"`
+	Floor        float64 `json:"floor,omitempty"`
+	Ceiling      float64 `json:"ceiling,omitempty"`
 	List         string  `json:"list"`
 	SleeperID    string  `json:"sleeperId"`
 	LogoURL      string  `json:"logoUrl"`
@@ -165,6 +168,9 @@ func parseRankings(raw []byte, listID string) ([]ranking, error) {
 			Proj5:      atof(col(row, "5yr. Proj")),
 			ADP:        col(row, "ADP"),
 			Value3D:    atof(col(row, "3D Value")),
+			Games:      atoi(col(row, "Games")),
+			Floor:      atof(col(row, "Floor Proj")),
+			Ceiling:    atof(col(row, "CeilingProj", "Ceiling Proj")),
 			LogoURL:    logoURL(team),
 		}
 		if item.Proj1 == 0 {
@@ -328,4 +334,13 @@ func atof(s string) float64 {
 	s = strings.TrimSpace(strings.ReplaceAll(s, ",", ""))
 	n, _ := strconv.ParseFloat(s, 64)
 	return n
+}
+
+func injuryRate(s string) float64 {
+	s = strings.TrimSpace(strings.TrimSuffix(s, "%"))
+	v := atof(s)
+	if v > 1 {
+		v = v / 100
+	}
+	return clamp(v, 0, 0.85)
 }
