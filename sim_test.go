@@ -67,7 +67,7 @@ func TestStartLineupTwoQBThreeFlex(t *testing.T) {
 		{SleeperID: "t1", Position: "TE", Sim: 8, Proj: 8},
 		{SleeperID: "d1", Position: "DEF", Sim: 7, Proj: 7},
 	}
-	starters, _, sim := startLineup(players)
+	starters, _, sim := startLineup(players, nil)
 	if len(starters) != 9 {
 		t.Fatalf("starters %d %#v", len(starters), idsOf(starters))
 	}
@@ -109,7 +109,7 @@ func TestExpectedSeasonHasFourteenWeeks(t *testing.T) {
 	for i, tm := range teams {
 		ids[i] = tm.userID
 	}
-	one := runSeason(teams, expandPairings(circlePairings(ids), 14), 4, 15, 1, false, nil, nil)
+	one := runSeason(teams, expandPairings(circlePairings(ids), 14), 4, 15, 1, false, nil, nil, nil)
 	if len(one.standings) != 10 {
 		t.Fatalf("standings %d", len(one.standings))
 	}

@@ -73,6 +73,10 @@ func (s *store) advise(userID string) askResult {
 			posHave[p.Position]++
 		}
 	}
+	qbCap := parseRoster(s.slots()).cap["QB"]
+	if qbCap <= 0 {
+		qbCap = 1
+	}
 
 	type cand struct {
 		id     string
@@ -102,7 +106,7 @@ func (s *store) advise(userID string) askResult {
 			if posHave[row.Position] >= 7 {
 				mult *= 0.5
 			}
-			if row.Position == "QB" && posHave["QB"] >= 3 {
+			if row.Position == "QB" && posHave["QB"] >= qbCap+1 {
 				mult *= 0.55
 			}
 			if row.Position == "DEF" && posHave["DEF"] >= 1 {

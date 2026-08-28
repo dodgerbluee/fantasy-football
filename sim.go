@@ -135,6 +135,9 @@ func (s *store) simulateSeason(c *sleeperClient, runs int, overlay bool) simRepo
 	if len(settings) == 0 {
 		settings = s.league.Settings
 	}
+	slots := append([]string{}, s.slots()...)
+	leagueCtx := s.leagueAIContextLocked()
+	kind := formatKind(slots)
 	s.mu.RUnlock()
 
 	playoffN := settingsInt(settings, "playoff_teams")
@@ -184,7 +187,7 @@ func (s *store) simulateSeason(c *sleeperClient, runs int, overlay bool) simRepo
 	}
 	if overlay {
 		dst, note, aiSrc = simAIDefense()
-		games, more, src := simAIMatchups(teams, pairings, dst)
+		games, more, src := simAIMatchups(teams, pairings, dst, slots, leagueCtx, kind)
 		if src != "" {
 			aiSrc = src
 		}
@@ -195,7 +198,7 @@ func (s *store) simulateSeason(c *sleeperClient, runs int, overlay bool) simRepo
 	}
 
 	run := func(seed int64, noisy bool) seasonResult {
-		return runSeason(teams, pairings, playoffN, playoffWeek, seed, noisy, dst, aiGames)
+		return runSeason(teams, pairings, playoffN, playoffWeek, seed, noisy, dst, aiGames, slots)
 	}
 
 	report := simReport{
@@ -495,7 +498,7 @@ type seasonResult struct {
 	last      simHeadline
 }
 
-func runSeason(teams []simTeam, pairings [][][2]string, playoffN, playoffWeek int, seed int64, noisy bool, dst map[string]map[string]float64, aiGames map[string][2]float64) seasonResult {
+func runSeason(teams []simTeam, pairings [][][2]string, playoffN, playoffWeek int, seed int64, noisy bool, dst map[string]map[string]float64, aiGames map[string][2]float64, slots []string) seasonResult {
 	byID := map[string]*simTeam{}
 	for i := range teams {
 		byID[teams[i].userID] = &teams[i]
@@ -521,7 +524,7 @@ func runSeason(teams []simTeam, pairings [][][2]string, playoffN, playoffWeek in
 			if home == nil || away == nil {
 				continue
 			}
-			g := playGame(*home, *away, week, rng, false, dst, aiGames)
+			g := playGame(*home, *away, week, rng, false, dst, aiGames, slots)
 			applyResult(stand, g)
 			reg = append(reg, g)
 		}
@@ -547,14 +550,14 @@ func runSeason(teams []simTeam, pairings [][][2]string, playoffN, playoffWeek in
 			if h == nil || a == nil {
 				continue
 			}
-			g := playGame(*h, *a, playoffWeek, rng, true, dst, aiGames)
+			g := playGame(*h, *a, playoffWeek, rng, true, dst, aiGames, slots)
 			semis = append(semis, g)
 		}
 		playoffs = append(playoffs, semis...)
 		if len(semis) >= 2 {
 			left, right := byID[semis[0].WinnerID], byID[semis[1].WinnerID]
 			if left != nil && right != nil {
-				final := playGame(*left, *right, playoffWeek+1, rng, true, dst, aiGames)
+				final := playGame(*left, *right, playoffWeek+1, rng, true, dst, aiGames, slots)
 				playoffs = append(playoffs, final)
 				if winner := stand[final.WinnerID]; winner != nil {
 					champ = headlineFromStanding(*winner)
@@ -569,9 +572,9 @@ func runSeason(teams []simTeam, pairings [][][2]string, playoffN, playoffWeek in
 	return seasonResult{reg: reg, playoffs: playoffs, standings: ranked, champion: champ, last: last}
 }
 
-func playGame(home, away simTeam, week int, rng *rand.Rand, playoff bool, dst map[string]map[string]float64, aiGames map[string][2]float64) simGame {
-	hs := scoreSide(home, week, rng, dst)
-	as := scoreSide(away, week, rng, dst)
+func playGame(home, away simTeam, week int, rng *rand.Rand, playoff bool, dst map[string]map[string]float64, aiGames map[string][2]float64, slots []string) simGame {
+	hs := scoreSide(home, week, rng, dst, slots)
+	as := scoreSide(away, week, rng, dst, slots)
 	if pts, ok := aiGames[gameKey(week, away.userID, home.userID)]; ok {
 		as = scaleSide(as, pts[0])
 		hs = scaleSide(hs, pts[1])
@@ -592,7 +595,7 @@ func playGame(home, away simTeam, week int, rng *rand.Rand, playoff bool, dst ma
 	return g
 }
 
-func scoreSide(team simTeam, week int, rng *rand.Rand, dst map[string]map[string]float64) simSide {
+func scoreSide(team simTeam, week int, rng *rand.Rand, dst map[string]map[string]float64, slots []string) simSide {
 	scored := make([]simPlayer, 0, len(team.players))
 	for _, p := range team.players {
 		mean, sim, opp, home := weekPoints(p, week, rng, dst)
@@ -602,7 +605,7 @@ func scoreSide(team simTeam, week int, rng *rand.Rand, dst map[string]map[string
 		p.Home = home
 		scored = append(scored, p)
 	}
-	starters, proj, sim := startLineup(scored)
+	starters, proj, sim := startLineup(scored, slots)
 	started := map[string]bool{}
 	for _, p := range starters {
 		started[p.SleeperID] = true
@@ -672,10 +675,20 @@ func weekPoints(p simPlayer, week int, rng *rand.Rand, dst map[string]map[string
 	return mean, sim, opp, home
 }
 
-func startLineup(players []simPlayer) (starters []simPlayer, proj, sim float64) {
-	slots := []string{"QB", "QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "FLEX", "FLEX", "DEF"}
-	used := map[int]bool{}
+func startLineup(players []simPlayer, slots []string) (starters []simPlayer, proj, sim float64) {
+	if len(slots) == 0 {
+		slots = []string{"QB", "QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "FLEX", "FLEX", "DEF"}
+	}
+	line := make([]string, 0, len(slots))
 	for _, slot := range slots {
+		u := strings.ToUpper(slot)
+		if u == "BN" || u == "IR" || u == "TAXI" {
+			continue
+		}
+		line = append(line, u)
+	}
+	used := map[int]bool{}
+	for _, slot := range line {
 		best := -1
 		bestScore := -1.0
 		for i, p := range players {
@@ -839,19 +852,19 @@ Keys are NFL abbreviations. Values are multipliers for fantasy points scored AGA
 	return out, parsed.Note, aiModel()
 }
 
-func simAIMatchups(teams []simTeam, pairings [][][2]string, dst map[string]map[string]float64) (map[string][2]float64, string, string) {
+func simAIMatchups(teams []simTeam, pairings [][][2]string, dst map[string]map[string]float64, slots []string, leagueCtx, kind string) (map[string][2]float64, string, string) {
 	byID := map[string]*simTeam{}
 	for i := range teams {
 		byID[teams[i].userID] = &teams[i]
 	}
 	type gameIn struct {
-		W  int    `json:"w"`
-		A  string `json:"a"`
-		H  string `json:"h"`
-		AN string `json:"an"`
-		HN string `json:"hn"`
-		AP int    `json:"ap"`
-		HP int    `json:"hp"`
+		W  int           `json:"w"`
+		A  string        `json:"a"`
+		H  string        `json:"h"`
+		AN string        `json:"an"`
+		HN string        `json:"hn"`
+		AP int           `json:"ap"`
+		HP int           `json:"hp"`
 		AS []matchupStar `json:"as"`
 		HS []matchupStar `json:"hs"`
 	}
@@ -863,8 +876,8 @@ func simAIMatchups(teams []simTeam, pairings [][][2]string, dst map[string]map[s
 			if away == nil || home == nil {
 				continue
 			}
-			as := scoreSide(*away, week, nil, dst)
-			hs := scoreSide(*home, week, nil, dst)
+			as := scoreSide(*away, week, nil, dst, slots)
+			hs := scoreSide(*home, week, nil, dst, slots)
 			games = append(games, gameIn{
 				W: week, A: away.userID, H: home.userID,
 				AN: away.name, HN: home.name,
@@ -874,9 +887,15 @@ func simAIMatchups(teams []simTeam, pairings [][][2]string, dst map[string]map[s
 		}
 	}
 	payload, _ := json.Marshal(games)
-	prompt := `Chopper Crashers is 10-team 2QB (2QB/2RB/2WR/1TE/3FLEX/DEF). Predict each fantasy matchup.
+	if kind == "" {
+		kind = formatKind(slots)
+	}
+	if leagueCtx == "" {
+		leagueCtx = "This league is a " + kind + " league (" + rosterMapLabel(slots) + ")"
+	}
+	prompt := leagueCtx + `. Predict each fantasy matchup for this ` + kind + ` league.
 Input already has opponent-adjusted priors: player.x is projected points vs that NFL defense (o) this week vs league-average DST.
-Adjust for stacks, injuries, 2QB, and whether the NFL matchup is a shootout or grind. Return JSON only:
+Adjust for stacks, injuries, this league's starter map (` + rosterMapLabel(slots) + `), and whether the NFL matchup is a shootout or grind. Do not assume 2QB unless format is 2QB or Superflex. Return JSON only:
 {"note":"one sentence","games":[{"w":1,"a":"awayUserId","h":"homeUserId","ap":128.4,"hp":133.1}]}
 Keep ids identical. Team totals 90-175. Return every game.` + "\n" + string(payload)
 	raw, err := completeLLMOpts(prompt, llmOpts{Format: "json", Predict: 2200, Timeout: 70 * time.Second, Label: "sim-matchups"})
