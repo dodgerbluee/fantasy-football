@@ -19,7 +19,10 @@ import (
 var embeddedKeeper []byte
 
 //go:embed data/season.csv
-var embeddedSeason []byte
+var embeddedSeasonSF []byte
+
+//go:embed data/season-1qb.csv
+var embeddedSeason1QB []byte
 
 const (
 	defaultLeagueID  = "1389347096515059712"
@@ -97,17 +100,24 @@ func main() {
 	if err != nil {
 		log.Fatalf("keeper rankings: %v", err)
 	}
-	season, err := parseRankings(embeddedSeason, "season")
+	seasonSF, err := parseRankings(embeddedSeasonSF, "season")
 	if err != nil {
-		log.Fatalf("season rankings: %v", err)
+		log.Fatalf("superflex season rankings: %v", err)
+	}
+	season1QB, err := parseRankings(embeddedSeason1QB, "season1qb")
+	if err != nil {
+		log.Fatalf("1qb season rankings: %v", err)
 	}
 	keeper = matchPlayers(keeper, players)
-	season = matchPlayers(season, players)
+	seasonSF = matchPlayers(seasonSF, players)
+	season1QB = matchPlayers(season1QB, players)
 	st := newStore([]namedList{
-		{id: "season", name: "This season", rows: season},
-		{id: "keeper", name: "Keeper", rows: keeper},
+		{id: "season1qb", name: "This season · 1QB", rows: season1QB},
+		{id: "season", name: "Superflex · This season", rows: seasonSF},
+		{id: "keeper", name: "Superflex · Keeper", rows: keeper},
 	}, youUserID, filepath.Join(dataDir, "manual.json"), filepath.Join(dataDir, "settings.json"), leagueIDs, seedDraft)
 	st.hydrateLeagues(client)
+	log.Printf("sqlite %s", filepath.Join(dataDir, "chopper.db"))
 	events := newHub()
 	var refreshMu sync.Mutex
 
@@ -121,32 +131,29 @@ func main() {
 		if leagueID == "" {
 			return fmt.Errorf("no league configured")
 		}
-		var league sleeperLeague
-		var draft sleeperDraft
-		var users []sleeperUser
-		var picks []sleeperPick
-		if err := client.get("/league/"+leagueID, &league); err != nil {
-			return err
-		}
-		if draftID == "" {
-			draftID = league.DraftID
-		}
-		if draftID == "" {
-			var drafts []sleeperDraft
-			if err := client.get("/league/"+leagueID+"/drafts", &drafts); err == nil && len(drafts) > 0 {
-				draftID = drafts[0].DraftID
+		if b, ok := st.loadBundle(leagueID); ok && strings.EqualFold(b.Draft.Status, "complete") && time.Since(b.Updated) < 30*time.Minute {
+			st.rememberLeague(b.League, b.Draft)
+			if st.apply(b.League, b.Draft, b.Users, b.Picks) {
+				raw, _ := json.Marshal(st.snapshot())
+				events.broadcast(raw)
 			}
+			return nil
 		}
-		if err := client.get("/draft/"+draftID, &draft); err != nil {
-			return err
-		}
-		if err := client.get("/league/"+leagueID+"/users", &users); err != nil {
-			return err
-		}
-		if err := client.get("/draft/"+draftID+"/picks", &picks); err != nil {
+		league, draft, users, picks, err := fetchLive(client, leagueID, draftID)
+		if err != nil {
+			if b, ok := st.loadBundle(leagueID); ok {
+				log.Printf("sleeper %v; using cached league %s", err, leagueID)
+				st.rememberLeague(b.League, b.Draft)
+				if st.apply(b.League, b.Draft, b.Users, b.Picks) {
+					raw, _ := json.Marshal(st.snapshot())
+					events.broadcast(raw)
+				}
+				return nil
+			}
 			return err
 		}
 		st.rememberLeague(league, draft)
+		st.saveBundle(leagueID, league, draft, users, picks)
 		if st.apply(league, draft, users, picks) {
 			raw, _ := json.Marshal(st.snapshot())
 			events.broadcast(raw)
@@ -171,16 +178,19 @@ func main() {
 	}
 	log.Printf("leagues: %s", strings.Join(names, ", "))
 	snap := st.snapshot()
-	log.Printf("board ready: keeper %d / season %d, sleeper taken %d",
-		len(snap.Lists[1].Players), len(snap.Lists[0].Players), snap.PickCount)
+	log.Printf("board ready: 1qb %d / sf-season %d / keeper %d, sleeper taken %d",
+		len(snap.Lists[0].Players), len(snap.Lists[1].Players), len(snap.Lists[2].Players), snap.PickCount)
 
 	go func() {
-		ticker := time.NewTicker(pollEvery)
-		defer ticker.Stop()
-		for range ticker.C {
+		for {
 			if err := refresh(); err != nil {
 				log.Printf("poll: %v", err)
 			}
+			wait := pollEvery
+			if st.pollIdle() {
+				wait = 45 * time.Second
+			}
+			time.Sleep(wait)
 		}
 	}()
 
@@ -324,8 +334,8 @@ func main() {
 				}
 				entry, err := client.resolveLeague(id)
 				if err != nil {
-					http.Error(w, err.Error(), http.StatusBadGateway)
-					return
+					log.Printf("resolve league %s: %v", id, err)
+					entry = leagueEntry{ID: id}
 				}
 				if err := st.addLeague(entry); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -333,8 +343,7 @@ func main() {
 				}
 			}
 			if err := refresh(); err != nil {
-				http.Error(w, err.Error(), http.StatusBadGateway)
-				return
+				log.Printf("league refresh: %v", err)
 			}
 			raw, _ := json.Marshal(st.snapshot())
 			events.broadcast(raw)
@@ -479,6 +488,35 @@ func env(key, fallback string) string {
 		return strings.Trim(v, `"'`)
 	}
 	return fallback
+}
+
+func fetchLive(client *sleeperClient, leagueID, draftID string) (sleeperLeague, sleeperDraft, []sleeperUser, []sleeperPick, error) {
+	var league sleeperLeague
+	var draft sleeperDraft
+	var users []sleeperUser
+	var picks []sleeperPick
+	if err := client.get("/league/"+leagueID, &league); err != nil {
+		return league, draft, users, picks, err
+	}
+	if draftID == "" {
+		draftID = league.DraftID
+	}
+	if draftID == "" {
+		var drafts []sleeperDraft
+		if err := client.get("/league/"+leagueID+"/drafts", &drafts); err == nil && len(drafts) > 0 {
+			draftID = drafts[0].DraftID
+		}
+	}
+	if err := client.get("/draft/"+draftID, &draft); err != nil {
+		return league, draft, users, picks, err
+	}
+	if err := client.get("/league/"+leagueID+"/users", &users); err != nil {
+		return league, draft, users, picks, err
+	}
+	if err := client.get("/draft/"+draftID+"/picks", &picks); err != nil {
+		return league, draft, users, picks, err
+	}
+	return league, draft, users, picks, nil
 }
 
 func loadDotEnv() {

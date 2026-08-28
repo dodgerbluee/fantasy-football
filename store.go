@@ -1,8 +1,10 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,6 +46,7 @@ type boardSnapshot struct {
 	Leagues        []leagueEntry  `json:"leagues,omitempty"`
 	ActiveLeagueID string         `json:"activeLeagueId,omitempty"`
 	Managers       []boardManager `json:"managers,omitempty"`
+	PreferredList  string         `json:"preferredList,omitempty"`
 }
 
 type boardManager struct {
@@ -81,6 +84,7 @@ type store struct {
 	userCache      map[string]sleeperUser
 	leagues        []leagueEntry
 	activeLeagueID string
+	db             *sql.DB
 }
 
 func newStore(lists []namedList, youUserID, manualPath, settingsPath string, seedLeagues []string, seedDraft string) *store {
@@ -96,9 +100,27 @@ func newStore(lists []namedList, youUserID, manualPath, settingsPath string, see
 		settingsPath:  settingsPath,
 		userCache:     map[string]sleeperUser{},
 	}
+	if settingsPath != "" {
+		db, err := openDB(filepath.Join(filepath.Dir(settingsPath), "chopper.db"))
+		if err != nil {
+			log.Printf("sqlite: %v", err)
+		} else {
+			s.db = db
+		}
+	}
+	s.migrateJSON()
 	s.loadManual()
 	s.loadSettings(seedLeagues, seedDraft)
 	return s
+}
+
+func (s *store) pollIdle() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.mockDraftID != "" {
+		return false
+	}
+	return strings.EqualFold(s.draft.Status, "complete")
 }
 
 func (s *store) apply(league sleeperLeague, draft sleeperDraft, users []sleeperUser, picks []sleeperPick) bool {
@@ -324,6 +346,7 @@ func (s *store) snapshot() boardSnapshot {
 		Leagues:        append([]leagueEntry{}, s.leagues...),
 		ActiveLeagueID: s.activeLeagueID,
 		Managers:       managers,
+		PreferredList:  s.seasonListID(),
 	}
 }
 
@@ -399,10 +422,19 @@ type manualFile struct {
 }
 
 func (s *store) loadManual() {
+	if raw, _, ok := s.kvGet("manual"); ok {
+		s.parseManual([]byte(raw))
+		return
+	}
 	raw, err := os.ReadFile(s.manualPath)
 	if err != nil {
 		return
 	}
+	s.parseManual(raw)
+	_ = s.kvSet("manual", string(raw))
+}
+
+func (s *store) parseManual(raw []byte) {
 	var file manualFile
 	if err := json.Unmarshal(raw, &file); err != nil {
 		var ids []string
@@ -431,14 +463,14 @@ func (s *store) saveManualLocked() error {
 			file.IDs = append(file.IDs, id)
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(s.manualPath), 0o755); err != nil {
-		return err
+	if raw, err := json.MarshalIndent(file, "", "  "); err == nil {
+		_ = s.kvSet("manual", string(raw))
+		if s.manualPath != "" {
+			_ = os.MkdirAll(filepath.Dir(s.manualPath), 0o755)
+			_ = os.WriteFile(s.manualPath, raw, 0o644)
+		}
 	}
-	raw, err := json.MarshalIndent(file, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(s.manualPath, raw, 0o644)
+	return nil
 }
 
 func displayName(u sleeperUser) string {
@@ -458,11 +490,27 @@ func teamName(u sleeperUser) string {
 }
 
 func loadPlayers(path string, client *sleeperClient) (map[string]sleeperPlayer, error) {
+	dbPath := filepath.Join(filepath.Dir(path), "chopper.db")
+	if db, err := openDB(dbPath); err == nil {
+		defer db.Close()
+		var raw string
+		var ts int64
+		if db.QueryRow(`SELECT v, updated_at FROM kv WHERE k = 'players'`).Scan(&raw, &ts) == nil && time.Since(time.Unix(ts, 0)) < 24*time.Hour {
+			var players map[string]sleeperPlayer
+			if json.Unmarshal([]byte(raw), &players) == nil && len(players) > 0 {
+				return players, nil
+			}
+		}
+	}
 	if raw, err := os.ReadFile(path); err == nil {
 		info, _ := os.Stat(path)
 		if info != nil && time.Since(info.ModTime()) < 24*time.Hour {
 			var players map[string]sleeperPlayer
 			if err := json.Unmarshal(raw, &players); err == nil && len(players) > 0 {
+				if db, err := openDB(dbPath); err == nil {
+					_, _ = db.Exec(`INSERT INTO kv(k, v, updated_at) VALUES('players', ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at`, string(raw), time.Now().Unix())
+					_ = db.Close()
+				}
 				return players, nil
 			}
 		}
@@ -474,11 +522,25 @@ func loadPlayers(path string, client *sleeperClient) (map[string]sleeperPlayer, 
 				return players, nil
 			}
 		}
+		if db, dbErr := openDB(dbPath); dbErr == nil {
+			var raw string
+			if db.QueryRow(`SELECT v FROM kv WHERE k = 'players'`).Scan(&raw) == nil {
+				_ = json.Unmarshal([]byte(raw), &players)
+			}
+			_ = db.Close()
+			if len(players) > 0 {
+				return players, nil
+			}
+		}
 		return nil, err
 	}
 	if raw, err := json.Marshal(players); err == nil {
 		_ = os.MkdirAll(filepath.Dir(path), 0o755)
 		_ = os.WriteFile(path, raw, 0o644)
+		if db, err := openDB(dbPath); err == nil {
+			_, _ = db.Exec(`INSERT INTO kv(k, v, updated_at) VALUES('players', ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at`, string(raw), time.Now().Unix())
+			_ = db.Close()
+		}
 	}
 	return players, nil
 }

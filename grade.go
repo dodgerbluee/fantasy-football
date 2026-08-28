@@ -117,8 +117,28 @@ func (s *store) roundCount() int {
 	return 17
 }
 
+func (s *store) qbSlots() int {
+	n := 0
+	for _, slot := range s.slots() {
+		if strings.EqualFold(slot, "QB") {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *store) seasonListID() string {
+	if s.qbSlots() <= 1 {
+		return "season1qb"
+	}
+	return "season"
+}
+
 func (s *store) lookup(sleeperID string) resolvedPlayer {
 	out := resolvedPlayer{SleeperID: sleeperID}
+	preferSeason := s.seasonListID()
+	var altSeason ranking
+	var haveAlt bool
 	for _, list := range s.lists {
 		for _, row := range list.rows {
 			if row.SleeperID != sleeperID {
@@ -135,7 +155,7 @@ func (s *store) lookup(sleeperID string) resolvedPlayer {
 				out.KeeperRank = row.Rank
 				out.Keeper3D = row.Value3D
 			}
-			if list.id == "season" {
+			if list.id == preferSeason {
 				out.SeasonRank = row.Rank
 				out.Season3D = row.Value3D
 				out.Bye = row.Bye
@@ -147,10 +167,28 @@ func (s *store) lookup(sleeperID string) resolvedPlayer {
 				out.Floor = row.Floor
 				out.Ceiling = row.Ceiling
 				out.Injury = injuryRate(row.InjuryRisk)
+			} else if list.id == "season" || list.id == "season1qb" {
+				altSeason = row
+				haveAlt = true
 			}
 			if out.Bye == 0 && row.Bye > 0 {
 				out.Bye = row.Bye
 			}
+		}
+	}
+	if out.SeasonRank == 0 && haveAlt {
+		out.SeasonRank = altSeason.Rank
+		out.Season3D = altSeason.Value3D
+		out.Games = altSeason.Games
+		out.SeasonProj = altSeason.Consensus
+		if out.SeasonProj == 0 {
+			out.SeasonProj = altSeason.Proj1
+		}
+		out.Floor = altSeason.Floor
+		out.Ceiling = altSeason.Ceiling
+		out.Injury = injuryRate(altSeason.InjuryRisk)
+		if out.Bye == 0 {
+			out.Bye = altSeason.Bye
 		}
 	}
 	return out

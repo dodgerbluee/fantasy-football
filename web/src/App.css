@@ -257,6 +257,12 @@ h1 {
   margin: 22px 0 16px;
 }
 
+.pane-body,
+.teams-wrap,
+.season {
+  margin-top: 22px;
+}
+
 .metric {
   padding: 16px 18px;
   border: 1px solid var(--line);
@@ -1065,7 +1071,7 @@ h1 {
 }
 
 .season .grade-bar {
-  margin-top: 8px;
+  margin-top: 0;
 }
 
 .sim-review {
