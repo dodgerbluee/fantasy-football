@@ -299,9 +299,16 @@ func (s *store) mocksPath() string {
 }
 
 func (s *store) mockHistory() []mockHistoryEntry {
+	if s.db != nil {
+		rows := s.loadMocksDB()
+		if rows == nil {
+			return []mockHistoryEntry{}
+		}
+		return rows
+	}
 	path := s.mocksPath()
 	if path == "" {
-		return nil
+		return []mockHistoryEntry{}
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -320,9 +327,6 @@ func (s *store) rememberMock(snap boardSnapshot) {
 		return
 	}
 	path := s.mocksPath()
-	if path == "" {
-		return
-	}
 	entry := mockHistoryEntry{
 		ID:        id,
 		Title:     snap.LeagueName,
@@ -352,6 +356,10 @@ func (s *store) rememberMock(snap boardSnapshot) {
 	if len(next) > 40 {
 		next = next[:40]
 	}
+	_ = s.saveMocksDB(next)
+	if path == "" {
+		return
+	}
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 	raw, err := json.MarshalIndent(mockHistoryFile{Mocks: next}, "", "  ")
 	if err != nil {
@@ -379,9 +387,6 @@ func (s *store) rememberMockGrade(report gradeReport) {
 		you = report.Teams[0]
 	}
 	path := s.mocksPath()
-	if path == "" {
-		return
-	}
 	next := s.mockHistory()
 	found := false
 	for i, row := range next {
@@ -400,6 +405,10 @@ func (s *store) rememberMockGrade(report gradeReport) {
 	if !found {
 		return
 	}
+	_ = s.saveMocksDB(next)
+	if path == "" {
+		return
+	}
 	raw, err := json.MarshalIndent(mockHistoryFile{Mocks: next}, "", "  ")
 	if err != nil {
 		return
@@ -413,14 +422,15 @@ func (s *store) forgetMock(id string) {
 		return
 	}
 	path := s.mocksPath()
-	if path == "" {
-		return
-	}
 	next := make([]mockHistoryEntry, 0)
 	for _, row := range s.mockHistory() {
 		if row.ID != id {
 			next = append(next, row)
 		}
+	}
+	_ = s.saveMocksDB(next)
+	if path == "" {
+		return
 	}
 	raw, err := json.MarshalIndent(mockHistoryFile{Mocks: next}, "", "  ")
 	if err != nil {

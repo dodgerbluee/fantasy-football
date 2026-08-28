@@ -170,7 +170,7 @@ func parseRankings(raw []byte, listID string) ([]ranking, error) {
 			Value3D:    atof(col(row, "3D Value")),
 			Games:      atoi(col(row, "Games")),
 			Floor:      atof(col(row, "Floor Proj")),
-			Ceiling:    atof(col(row, "CeilingProj", "Ceiling Proj")),
+			Ceiling:    atof(col(row, "CeilingProjCeil Proj", "CeilingProj", "Ceiling Proj")),
 			LogoURL:    logoURL(team),
 		}
 		if item.Proj1 == 0 {

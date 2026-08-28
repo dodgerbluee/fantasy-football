@@ -6,6 +6,9 @@ data/manual.json
 data/settings.json
 data/mocks.json
 data/players-nfl.json
+data/chopper.db
+data/chopper.db-wal
+data/chopper.db-shm
 .env
 *.md
 dev.sh

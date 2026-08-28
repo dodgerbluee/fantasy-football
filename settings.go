@@ -55,6 +55,14 @@ func parseLeagueID(raw string) string {
 func (s *store) loadSettings(seed []string, seedDraft string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if rows := s.loadLeaguesDB(); len(rows) > 0 {
+		s.leagues = rows
+		s.activeLeagueID = s.metaGet("active_league")
+		if s.activeLeagueID == "" {
+			s.activeLeagueID = s.leagues[0].ID
+		}
+		return
+	}
 	if s.settingsPath != "" {
 		if raw, err := os.ReadFile(s.settingsPath); err == nil {
 			var file settingsFile
@@ -64,6 +72,7 @@ func (s *store) loadSettings(seed []string, seedDraft string) {
 				if s.activeLeagueID == "" {
 					s.activeLeagueID = s.leagues[0].ID
 				}
+				_ = s.saveLeaguesDB()
 				return
 			}
 		}
@@ -80,9 +89,15 @@ func (s *store) loadSettings(seed []string, seedDraft string) {
 	if len(s.leagues) > 0 {
 		s.activeLeagueID = s.leagues[0].ID
 	}
+	_ = s.saveLeaguesDB()
 }
 
 func (s *store) saveSettingsLocked() error {
+	if s.db != nil {
+		if err := s.saveLeaguesDB(); err != nil {
+			return err
+		}
+	}
 	if s.settingsPath == "" {
 		return nil
 	}

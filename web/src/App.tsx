@@ -60,6 +60,7 @@ type Board = {
   model?: string;
   leagues?: LeagueEntry[];
   activeLeagueId?: string;
+  preferredList?: string;
 };
 
 type LeagueEntry = {
@@ -404,7 +405,7 @@ function pickLabel(player: Player) {
 
 function metaLabel(player: Player, listId: string) {
   if (player.taken) return pickLabel(player);
-  if (listId === "season" && player.adp) return `ADP ${player.adp}`;
+  if ((listId === "season" || listId === "season1qb") && player.adp) return `ADP ${player.adp}`;
   return `${player.proj1.toFixed(0)} 1-yr`;
 }
 
@@ -421,7 +422,7 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [positions, setPositions] = useState<PosFilter[]>([...POSITION_FILTERS]);
   const [hideTaken, setHideTaken] = useState(true);
-  const [listId, setListId] = useState("season");
+  const [listId, setListId] = useState("season1qb");
   const [pending, setPending] = useState<Player | null>(null);
   const [view, setView] = useState<ViewId>("board");
   const [mockPane, setMockPane] = useState<MockPane>("hub");
@@ -445,7 +446,7 @@ export default function App() {
   const [simming, setSimming] = useState(false);
   const [simWeek, setSimWeek] = useState(1);
 
-  function applyBoard(data: Board) {
+  function applyBoard(data: Board, opts?: { preferList?: boolean }) {
     setBoard((prev) => {
       if (watchingRef.current === null) {
         watchingRef.current = data.mock ? "mock" : "league";
@@ -465,6 +466,9 @@ export default function App() {
       }
       return data;
     });
+    if (opts?.preferList && data.preferredList) {
+      setListId(data.preferredList);
+    }
   }
 
   async function load(force = false) {
@@ -582,9 +586,8 @@ export default function App() {
       });
       if (!res.ok) throw new Error(await res.text());
       const data = (await res.json()) as Board;
-      applyBoard(data);
+      applyBoard(data, { preferList: true });
       setMockId(id);
-      setListId("season");
       setGrades(null);
       setSim(null);
       setOpenTeam(null);
@@ -611,8 +614,7 @@ export default function App() {
         cache: "no-store",
       });
       if (!res.ok) throw new Error(await res.text());
-      applyBoard((await res.json()) as Board);
-      setListId("season");
+      applyBoard((await res.json()) as Board, { preferList: true });
       setGrades(null);
       setSim(null);
       setOpenTeam(null);
@@ -663,7 +665,7 @@ export default function App() {
 
   async function applyLeagueBoard(data: Board) {
     watchingRef.current = "league";
-    applyBoard(data);
+    applyBoard(data, { preferList: true });
     setView("board");
     setGrades(null);
     setSim(null);
@@ -705,7 +707,9 @@ export default function App() {
         cache: "no-store",
       });
       if (!res.ok) throw new Error(await res.text());
-      applyLeagueBoard((await res.json()) as Board);
+      watchingRef.current = "league";
+      applyBoard((await res.json()) as Board);
+      setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not add league");
     } finally {
@@ -1234,7 +1238,7 @@ function TeamsView({
   scheme: Scheme;
   model?: string;
 }) {
-  if (!grades) return <p className="foot">Loading rosters…</p>;
+  if (!grades) return <p className="foot pane-body">Loading rosters…</p>;
   const selected = grades.teams.find((t) => t.userId === openTeam) || grades.teams[0];
   const shown = selected ? shownGrade(selected, scheme) : null;
   return (
@@ -1339,7 +1343,7 @@ function GradesView({
   const sourceLabel = usingAI ? aiName : "Formula";
   const [focusId, setFocusId] = useState<string | null>(null);
   return (
-    <div>
+    <div className="pane-body">
       <div className="grade-bar">
         <div>
           <p>
@@ -1508,8 +1512,8 @@ function SettingsView({
           <p className="kicker">Sleeper</p>
           <h2>Leagues</h2>
           <p>
-            Seeded from <code>SLEEPER_LEAGUE_ID</code> (comma-separated). The active league drives the board,
-            draft grade history chart, and season sim.
+            Leagues are stored in a local SQLite database so they survive restarts. Paste a league ID or Sleeper URL
+            and add it here. The active league drives the board, draft grade history chart, and season sim.
           </p>
         </div>
       </div>
