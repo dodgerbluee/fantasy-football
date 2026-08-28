@@ -61,6 +61,8 @@ type timelinePoint struct {
 
 type gradeReport struct {
 	Slots     []string        `json:"slots"`
+	Format    string          `json:"format,omitempty"`
+	RosterMap string          `json:"rosterMap,omitempty"`
 	Teams     []teamCard      `json:"teams"`
 	Timeline  []timelinePoint `json:"timeline"`
 	YouUserID string          `json:"youUserId"`
@@ -445,6 +447,72 @@ func parseRoster(slots []string) rosterShape {
 	return rosterShape{min: min, cap: cap, starters: starters}
 }
 
+func formatKind(slots []string) string {
+	qb, sflex := 0, 0
+	for _, slot := range slots {
+		switch strings.ToUpper(slot) {
+		case "QB":
+			qb++
+		case "SUPER_FLEX", "SUPERFLEX", "Q/W/R/T":
+			sflex++
+		}
+	}
+	if sflex > 0 {
+		return "Superflex"
+	}
+	if qb >= 2 {
+		return "2QB"
+	}
+	return "1QB"
+}
+
+func rosterMapLabel(slots []string) string {
+	counts := map[string]int{}
+	order := make([]string, 0, 8)
+	for _, slot := range slots {
+		u := strings.ToUpper(slot)
+		switch u {
+		case "BN", "IR", "TAXI":
+			continue
+		case "SUPER_FLEX", "SUPERFLEX", "Q/W/R/T":
+			u = "SUPERFLEX"
+		}
+		if counts[u] == 0 {
+			order = append(order, u)
+		}
+		counts[u]++
+	}
+	parts := make([]string, 0, len(order))
+	for _, k := range order {
+		n := counts[k]
+		if k == "SUPERFLEX" {
+			if n == 1 {
+				parts = append(parts, "SUPERFLEX")
+			} else {
+				parts = append(parts, strconv.Itoa(n)+"SUPERFLEX")
+			}
+			continue
+		}
+		parts = append(parts, strconv.Itoa(n)+k)
+	}
+	if len(parts) == 0 {
+		return "unknown roster"
+	}
+	return strings.Join(parts, "/")
+}
+
+func (s *store) leagueAIContextLocked() string {
+	slots := s.slots()
+	name := s.league.Name
+	if name == "" {
+		name = s.homeLeague.Name
+	}
+	if name == "" {
+		name = "This league"
+	}
+	return name + " is a " + strconv.Itoa(s.teamCount()) + "-team " + formatKind(slots) + " league (" + rosterMapLabel(slots) + ")"
+}
+
 func scoreTeam(assigned, unused []teamPlayer, slots []string, draftDone bool) teamGrade {
 	shape := parseRoster(slots)
 	have := map[string]int{}
@@ -523,8 +591,8 @@ func scoreTeam(assigned, unused []teamPlayer, slots []string, draftDone bool) te
 	if got, want := have["DEF"], shape.min["DEF"]; want > 0 && got < want {
 		needs = append(needs, "DEF")
 	}
-	// One backup QB is normal in 2QB. A 4th QB is a wasted pick.
-	if qbCap := shape.cap["QB"]; have["QB"] > qbCap+1 {
+	// One backup QB is normal. Extra beyond that is a wasted pick.
+	if qbCap := shape.cap["QB"]; qbCap > 0 && have["QB"] > qbCap+1 {
 		extra := have["QB"] - qbCap - 1
 		notes = append(notes, strconv.Itoa(extra)+" extra QB on the bench")
 		score -= 2.5 * float64(extra)
@@ -540,7 +608,7 @@ func scoreTeam(assigned, unused []teamPlayer, slots []string, draftDone bool) te
 		Notes:         notes,
 		Needs:         needs,
 	}
-	g.Summary = formulaSummary(assigned, g, have, shape)
+	g.Summary = formulaSummary(assigned, g, have, shape, slots)
 	return g
 }
 
@@ -555,7 +623,7 @@ func mean(xs []float64) float64 {
 	return sum / float64(len(xs))
 }
 
-func formulaSummary(assigned []teamPlayer, grade teamGrade, have map[string]int, shape rosterShape) string {
+func formulaSummary(assigned []teamPlayer, grade teamGrade, have map[string]int, shape rosterShape, slots []string) string {
 	stars := make([]teamPlayer, 0, 4)
 	for _, p := range assigned {
 		if p.Name == "" || p.Slot == "BN" || p.Slot == "DEF" || p.Slot == "K" {
@@ -584,7 +652,7 @@ func formulaSummary(assigned []teamPlayer, grade teamGrade, have map[string]int,
 	if len(grade.Notes) > 0 {
 		return lead + " " + strings.TrimSuffix(grade.Notes[0], ".") + "."
 	}
-	return lead + " Starters fit the 2QB map."
+	return lead + " Starters fit the " + formatKind(slots) + " map."
 }
 
 func article(letter string) string {
@@ -610,8 +678,11 @@ func (s *store) gradeReport() gradeReport {
 	defer s.mu.RUnlock()
 	live := s.teamsLocked(s.pickList)
 	timeline := s.timelineLocked(live)
+	slots := s.slots()
 	return gradeReport{
-		Slots:     s.slots(),
+		Slots:     slots,
+		Format:    formatKind(slots),
+		RosterMap: rosterMapLabel(slots),
 		Teams:     live,
 		Timeline:  timeline,
 		YouUserID: s.youUserID,

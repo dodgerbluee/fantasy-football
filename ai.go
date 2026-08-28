@@ -269,13 +269,19 @@ func (s *store) askAI(userID string, overlay bool) askResult {
 	if !overlay {
 		return base
 	}
+	s.mu.RLock()
+	leagueCtx := s.leagueAIContextLocked()
+	kind := formatKind(s.slots())
+	s.mu.RUnlock()
 	payload, _ := json.Marshal(map[string]any{
+		"league":      leagueCtx,
+		"format":      kind,
 		"rosterNeeds": base.Needs,
 		"suggestions": base.Suggestions,
 		"narrative":   base.Narrative,
 		"manager":     base.For,
 	})
-	prompt := "You are a 2QB fantasy football draft assistant. Using this JSON, pick one player and explain in 2 short sentences why, considering both keeper value and this-season value, and that extra RBs/WRs who cannot start are wasted. Return JSON {\"name\": \"\", \"narrative\": \"\"} only.\n" + string(payload)
+	prompt := "You are a " + kind + " fantasy football draft assistant. League context: " + leagueCtx + ". Using this JSON, pick one player and explain in 2 short sentences why, considering both keeper value and this-season value for THIS league's roster, and that extras who cannot start are wasted. Do not assume 2QB unless format is 2QB or Superflex. Return JSON {\"name\": \"\", \"narrative\": \"\"} only.\n" + string(payload)
 	narrative, err := completeLLMOpts(prompt, llmOpts{Format: "json", Predict: 80, Label: "ask"})
 	if err != nil || narrative == "" {
 		log.Printf("ask overlay: %v", err)
@@ -329,8 +335,12 @@ func (s *store) gradeWithAI() gradeReport {
 	n := len(report.Teams)
 	workers := overlayWorkers()
 	src, model := llmSource()
+	s.mu.RLock()
+	leagueCtx := s.leagueAIContextLocked()
+	kind := formatKind(s.slots())
+	s.mu.RUnlock()
 	start := time.Now()
-	log.Printf("ai overlay start teams=%d source=%s model=%s timeout=%s workers=%d", n, src, model, ollamaTimeout(), workers)
+	log.Printf("ai overlay start teams=%d source=%s model=%s timeout=%s workers=%d format=%s", n, src, model, ollamaTimeout(), workers, kind)
 	ch := make(chan overlay, n)
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
@@ -342,7 +352,7 @@ func (s *store) gradeWithAI() gradeReport {
 			defer func() { <-sem }()
 			t0 := time.Now()
 			log.Printf("ai overlay %s: generating", team.Name)
-			reason, score, err := gradeOneTeam(team)
+			reason, score, err := gradeOneTeam(team, leagueCtx, kind)
 			ch <- overlay{i: i, reason: reason, score: score, err: err, took: time.Since(t0)}
 		}(i, team)
 	}
@@ -370,7 +380,7 @@ func (s *store) gradeWithAI() gradeReport {
 	return report
 }
 
-func gradeOneTeam(team teamCard) (string, float64, error) {
+func gradeOneTeam(team teamCard, leagueCtx, kind string) (string, float64, error) {
 	players := make([]map[string]any, 0)
 	for _, p := range team.Players {
 		if p.Name == "" {
@@ -386,6 +396,8 @@ func gradeOneTeam(team teamCard) (string, float64, error) {
 		})
 	}
 	payload, _ := json.Marshal(map[string]any{
+		"league":  leagueCtx,
+		"format":  kind,
 		"team":    team.TeamName,
 		"manager": team.Name,
 		"formula": team.Grade.Score,
@@ -393,9 +405,9 @@ func gradeOneTeam(team teamCard) (string, float64, error) {
 		"needs":   uniqueStrings(team.Grade.Needs),
 		"players": players,
 	})
-	prompt := `You grade one fantasy team. Copy this shape exactly.
+	prompt := `You grade one fantasy team in a ` + kind + ` league. Context: ` + leagueCtx + `. Copy this shape exactly.
 Example: {"score":80.5,"reason":"Late-round Herbert is a steal but there is no WR."}
-Formula score is ` + fmt.Sprintf("%.1f", team.Grade.Score) + `. Move it by at most 8. Reason: one plain sentence, 20 words max.
+Formula score is ` + fmt.Sprintf("%.1f", team.Grade.Score) + `. Move it by at most 8. Reason: one plain sentence, 20 words max. Judge depth against THIS league's starter slots, not a generic 2QB league.
 ` + string(payload)
 	raw, err := completeLLMOpts(prompt, llmOpts{Format: "json", Predict: 120, Label: team.Name})
 	if err != nil {

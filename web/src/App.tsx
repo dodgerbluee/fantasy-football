@@ -112,6 +112,8 @@ type TeamCard = {
 
 type GradeReport = {
   slots: string[];
+  format?: string;
+  rosterMap?: string;
   teams: TeamCard[];
   timeline: { label: string; round: number; complete: boolean; scores: Record<string, number> }[];
   youUserId: string;
@@ -1348,9 +1350,9 @@ function GradesView({
         <div>
           <p>
             {scheme === "formula"
-              ? "CSV ranks + Chopper 2QB roster map (2QB / 2RB / 2WR / 1TE / 3FLEX / DEF)."
+              ? `CSV ranks + ${grades?.format || "league"} roster map${grades?.rosterMap ? ` (${grades.rosterMap.replaceAll("/", " / ")})` : ""}.`
               : usingAI
-                ? `${aiName} overlay on the formula.`
+                ? `${aiName} overlay on the formula for this ${grades?.format || "league"} roster.`
                 : `Formula until ${aiName} returns.`}
           </p>
         </div>
@@ -1676,7 +1678,7 @@ function SeasonView({
       <div className="grade-bar">
         <div>
           <p>
-            Weekly scores vs that week's NFL opponent, adjusted to DST vs league-average, Chopper lineup, Sleeper schedule.
+            Weekly scores vs that week's NFL opponent, adjusted to DST vs league-average, this league's lineup, Sleeper schedule.
             {scheme === "ai" ? ` ${aiName} then predicts each fantasy matchup.` : " Switch to AI to have Gemma predict each matchup."}
           </p>
         </div>
