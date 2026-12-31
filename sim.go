@@ -85,10 +85,10 @@ type simReviewTeam struct {
 }
 
 type simHeadline struct {
-	UserID   string `json:"userId"`
-	Name     string `json:"name"`
-	TeamName string `json:"teamName"`
-	Count    int    `json:"count"`
+	UserID   string  `json:"userId"`
+	Name     string  `json:"name"`
+	TeamName string  `json:"teamName"`
+	Count    int     `json:"count"`
 	Rate     float64 `json:"rate"`
 }
 
