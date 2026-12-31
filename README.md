@@ -13,7 +13,7 @@ UI: http://localhost:5173 · API: http://localhost:8791
 
 ## Homelab
 
-GitHub Actions builds `ghcr.io/dodgerbluee/fantasy-football:latest` on push to `main`.
+GitHub Actions publishes `ghcr.io/dodgerbluee/fantasy-football:dev` on push to `main`. The "Promote to latest" workflow releases it as `latest`.
 
 ```sh
 cp .env.example .env
