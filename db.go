@@ -195,11 +195,11 @@ func (s *store) saveMocksDB(rows []mockHistoryEntry) error {
 }
 
 type sleeperBundle struct {
-	League  sleeperLeague  `json:"league"`
-	Draft   sleeperDraft   `json:"draft"`
-	Users   []sleeperUser  `json:"users"`
-	Picks   []sleeperPick  `json:"picks"`
-	Updated time.Time      `json:"updated"`
+	League  sleeperLeague `json:"league"`
+	Draft   sleeperDraft  `json:"draft"`
+	Users   []sleeperUser `json:"users"`
+	Picks   []sleeperPick `json:"picks"`
+	Updated time.Time     `json:"updated"`
 }
 
 func (s *store) saveBundle(leagueID string, league sleeperLeague, draft sleeperDraft, users []sleeperUser, picks []sleeperPick) {
